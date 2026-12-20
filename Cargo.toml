@@ -1,0 +1,31 @@
+[package]
+name = "tandem"
+version = "0.1.0"
+edition = "2024"
+description = "A dual-pane GNOME file manager"
+license = "MIT"
+
+[lib]
+name = "tandem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tandem"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = { version = "0.11.5", features = ["gnome_50"] }
+libadwaita = { version = "0.9.2", features = ["v1_9", "gtk_v4_22"] }
+vte4 = { version = "0.10.0", features = ["v0_84"] }
+gdk-pixbuf = "0.22"
+gio = { version = "0.22", features = ["v2_88"] }
+glib = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
