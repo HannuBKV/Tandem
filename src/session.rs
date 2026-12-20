@@ -28,6 +28,7 @@ impl ViewMode {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "list" => Some(ViewMode::List),
@@ -63,10 +64,6 @@ fn default_width() -> i32 {
 
 fn default_height() -> i32 {
     780
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +139,8 @@ impl Session {
 pub struct Settings {
     pub show_hidden: bool,
     pub sidebar_visible: bool,
+    /// Tandem mode: two panes side by side (true) or a single column (false).
+    pub tandem: bool,
     /// Bookmarked locations as GIO URIs.
     pub bookmarks: Vec<String>,
 }
@@ -151,6 +150,7 @@ impl Default for Settings {
         Settings {
             show_hidden: false,
             sidebar_visible: true,
+            tandem: true,
             bookmarks: Vec::new(),
         }
     }
@@ -282,9 +282,11 @@ mod tests {
         let dir = TempDir::new("corrupt");
         fs::write(dir.path().join(SESSION_FILE), b"{not json").unwrap();
         assert!(load_session_from(dir.path()).is_none());
-        let mut s = Session::default();
-        s.width = 10;
-        s.active_pane = 9;
+        let mut s = Session {
+            width: 10,
+            active_pane: 9,
+            ..Session::default()
+        };
         s.sanitize();
         assert!(s.width >= 640);
         assert_eq!(s.active_pane, 1);
@@ -297,12 +299,29 @@ mod tests {
         let settings = Settings {
             show_hidden: true,
             sidebar_visible: false,
+            tandem: false,
             bookmarks: vec!["file:///home/hannu/3Dmodels".into()],
         };
         save_settings_to(dir.path(), &settings).unwrap();
         assert_eq!(load_settings_from(dir.path()), settings);
         fs::write(dir.path().join(SETTINGS_FILE), b"junk").unwrap();
         assert_eq!(load_settings_from(dir.path()), Settings::default());
+    }
+
+    #[test]
+    fn legacy_settings_default_to_tandem_mode() {
+        let dir = TempDir::new("legacy");
+        // Old settings.json written before the tandem toggle existed.
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            br#"{"show_hidden": true, "sidebar_visible": false, "bookmarks": []}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(dir.path());
+        assert!(loaded.show_hidden);
+        assert!(!loaded.sidebar_visible);
+        assert!(loaded.tandem);
+        assert!(loaded.bookmarks.is_empty());
     }
 
     #[test]

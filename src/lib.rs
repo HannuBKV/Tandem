@@ -5,7 +5,17 @@
 //! interface modules.
 
 pub mod app;
+pub mod browser;
+pub mod dialogs;
 pub mod filter;
+pub mod format;
 pub mod location;
+pub mod menus;
 pub mod ops;
+pub mod pane;
+pub mod preview;
 pub mod session;
+pub mod sidebar;
+pub mod terminal;
+pub mod transfer;
+pub mod window;

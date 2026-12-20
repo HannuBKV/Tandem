@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tandem::ops::{
     ConflictDecision, ConflictRequest, OpError, OpErrorKind, OpsContext, Progress, TestFaults,
-    TransferStats, copy_into_dir, create_folder, move_into_dir, rename_path, trash_path,
+    copy_into_dir, create_folder, move_into_dir, rename_path, trash_path,
 };
 
 const OLD: &[u8] = b"ORIGINAL-DESTINATION-CONTENT";

@@ -88,6 +88,7 @@ impl SortKey {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "name" => Some(SortKey::Name),

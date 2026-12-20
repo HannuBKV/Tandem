@@ -1,0 +1,1306 @@
+//! The browser: directory model, filtering, sorting, list/grid views, history,
+//! breadcrumbs data and all navigation behaviour of one tab.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gio::prelude::*;
+use gtk::glib;
+use gtk4 as gtk;
+use libadwaita::prelude::*;
+
+use crate::filter::{SortEntry, SortKey, SortSpec, cmp_entries, matches_filter};
+use crate::format::{self, Crumb};
+use crate::location::LocationTarget;
+use crate::preview::PreviewPanel;
+use crate::session::{TabSession, ViewMode};
+use crate::window::WindowState;
+
+const ATTRS: &str =
+    "standard::*,standard::file,time::modified,time::modified-usec,unix::mode,access::can-read";
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    uri: String,
+    selected_uri: Option<String>,
+    scroll: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRestore {
+    selected_uri: Option<String>,
+    scroll: f64,
+}
+
+struct FilterState {
+    query: String,
+    show_hidden: bool,
+}
+
+struct BrowserState {
+    location: gio::File,
+    uri: String,
+    filter: String,
+    sort: SortSpec,
+    view_mode: ViewMode,
+    show_preview: bool,
+    back: Vec<HistoryEntry>,
+    forward: Vec<HistoryEntry>,
+    pending_restore: Option<PendingRestore>,
+    pending_saw_loading: bool,
+}
+
+pub struct Browser {
+    pub root: gtk::Overlay,
+    pub stack: gtk::Stack,
+    pub preview: Rc<PreviewPanel>,
+    window: Rc<WindowState>,
+    pane_index: usize,
+    state: Rc<RefCell<BrowserState>>,
+    filter_state: Rc<RefCell<FilterState>>,
+    sort_state: Rc<RefCell<SortSpec>>,
+    dir_list: gtk::DirectoryList,
+    sort_model: gtk::SortListModel,
+    custom_filter: gtk::CustomFilter,
+    custom_sorter: gtk::CustomSorter,
+    list_sel: gtk::MultiSelection,
+    grid_sel: gtk::MultiSelection,
+    view_stack: gtk::Stack,
+    list_view: gtk::ListView,
+    grid_view: gtk::GridView,
+    scrolled_list: gtk::ScrolledWindow,
+    scrolled_grid: gtk::ScrolledWindow,
+    nomatch_page: libadwaita::StatusPage,
+    error_page: libadwaita::StatusPage,
+    page: RefCell<Option<libadwaita::TabPage>>,
+    mirroring: Cell<bool>,
+    error_buttons: RefCell<Option<(gtk::Button, gtk::Button)>>,
+}
+
+fn make_filter_func(state: Rc<RefCell<FilterState>>) -> impl Fn(&glib::Object) -> bool + 'static {
+    move |obj| {
+        let Some(info) = obj.downcast_ref::<gio::FileInfo>() else {
+            return false;
+        };
+        let st = state.borrow();
+        if !st.show_hidden && info.is_hidden() {
+            return false;
+        }
+        matches_filter(&info.display_name(), &st.query)
+    }
+}
+
+fn sort_entry(info: &gio::FileInfo) -> SortEntry {
+    SortEntry {
+        name: info.display_name().to_string(),
+        is_dir: info.file_type() == gio::FileType::Directory,
+        size: info.size().max(0) as u64,
+        mtime: info.attribute_uint64("time::modified") as i64,
+        content_type: info
+            .content_type()
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
+    }
+}
+
+fn make_sort_func(
+    state: Rc<RefCell<SortSpec>>,
+) -> impl Fn(&glib::Object, &glib::Object) -> gtk::Ordering + 'static {
+    move |a, b| {
+        let (Some(ia), Some(ib)) = (
+            a.downcast_ref::<gio::FileInfo>(),
+            b.downcast_ref::<gio::FileInfo>(),
+        ) else {
+            return gtk::Ordering::Equal;
+        };
+        let ea = sort_entry(ia);
+        let eb = sort_entry(ib);
+        match cmp_entries(&ea, &eb, &state.borrow()) {
+            std::cmp::Ordering::Less => gtk::Ordering::Smaller,
+            std::cmp::Ordering::Equal => gtk::Ordering::Equal,
+            std::cmp::Ordering::Greater => gtk::Ordering::Larger,
+        }
+    }
+}
+
+fn set_icon_from_info(image: &gtk::Image, info: &gio::FileInfo, pixel_size: i32) {
+    if let Some(icon) = info.icon() {
+        image.set_from_gicon(&icon);
+    } else {
+        image.set_icon_name(Some(if info.file_type() == gio::FileType::Directory {
+            "folder-symbolic"
+        } else {
+            "text-x-generic-symbolic"
+        }));
+    }
+    image.set_pixel_size(pixel_size);
+}
+
+fn popover_for_row(row: &impl IsA<gtk::Widget>) -> gtk::PopoverMenu {
+    let popover = gtk::PopoverMenu::from_model(Some(&crate::menus::pane_menu()));
+    popover.set_parent(row);
+    popover.set_has_arrow(false);
+    popover
+}
+
+fn attach_context_gesture(
+    row: &gtk::Box,
+    popover: &gtk::PopoverMenu,
+    pos_cell: Rc<Cell<u32>>,
+    selection: gtk::MultiSelection,
+) {
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    let popover = popover.clone();
+    let row = row.clone();
+    gesture.connect_pressed(move |_, _n_press, x, y| {
+        let pos = pos_cell.get();
+        if !selection.is_selected(pos) {
+            selection.select_item(pos, true);
+        }
+        let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+        popover.set_pointing_to(Some(&rect));
+        popover.popup();
+    });
+    row.add_controller(gesture);
+}
+
+fn list_row_parts(row: &gtk::Widget) -> (gtk::Image, gtk::Label, gtk::Label, gtk::Label) {
+    let icon = row
+        .first_child()
+        .and_then(|w| w.downcast::<gtk::Image>().ok())
+        .expect("list row icon");
+    let name = icon
+        .next_sibling()
+        .and_then(|w| w.downcast::<gtk::Label>().ok())
+        .expect("list row name");
+    let size = name
+        .next_sibling()
+        .and_then(|w| w.downcast::<gtk::Label>().ok())
+        .expect("list row size");
+    let date = size
+        .next_sibling()
+        .and_then(|w| w.downcast::<gtk::Label>().ok())
+        .expect("list row date");
+    (icon, name, size, date)
+}
+
+fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    let positions: Rc<RefCell<HashMap<usize, Rc<Cell<u32>>>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let positions_setup = positions.clone();
+    factory.connect_setup(move |_factory, obj| {
+        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row.add_css_class("tandem-list-row");
+        let icon = gtk::Image::new();
+        let name = gtk::Label::new(None);
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let size = gtk::Label::new(None);
+        size.add_css_class("dim-label");
+        size.set_xalign(1.0);
+        size.set_size_request(84, -1);
+        let date = gtk::Label::new(None);
+        date.add_css_class("dim-label");
+        date.set_xalign(0.0);
+        date.set_size_request(128, -1);
+        date.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        row.append(&icon);
+        row.append(&name);
+        row.append(&size);
+        row.append(&date);
+        let popover = popover_for_row(&row);
+        let pos_cell = Rc::new(Cell::new(0u32));
+        positions_setup
+            .borrow_mut()
+            .insert(list_item.as_ptr() as usize, pos_cell.clone());
+        attach_context_gesture(&row, &popover, pos_cell, selection.clone());
+        list_item.set_child(Some(&row));
+    });
+    let positions_bind = positions.clone();
+    factory.connect_bind(move |_factory, obj| {
+        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(info) = list_item
+            .item()
+            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+        else {
+            return;
+        };
+        if let Some(cell) = positions_bind.borrow().get(&(list_item.as_ptr() as usize)) {
+            cell.set(list_item.position());
+        }
+        let Some(row) = list_item.child() else { return };
+        let (icon, name, size, date) = list_row_parts(&row);
+        set_icon_from_info(&icon, &info, 16);
+        name.set_text(&info.display_name());
+        if info.file_type() == gio::FileType::Directory {
+            size.set_text("");
+        } else {
+            size.set_text(&format::human_size(info.size().max(0) as u64));
+        }
+        let mtime = info.attribute_uint64("time::modified") as i64;
+        date.set_text(&format::format_mtime(mtime));
+    });
+    let positions_teardown = positions;
+    factory.connect_teardown(move |_factory, obj| {
+        if let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() {
+            positions_teardown
+                .borrow_mut()
+                .remove(&(list_item.as_ptr() as usize));
+        }
+    });
+    factory
+}
+
+fn build_grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    let positions: Rc<RefCell<HashMap<usize, Rc<Cell<u32>>>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let positions_setup = positions.clone();
+    factory.connect_setup(move |_factory, obj| {
+        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let cell = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        cell.add_css_class("tandem-grid-cell");
+        cell.set_size_request(104, -1);
+        let icon = gtk::Image::new();
+        icon.set_halign(gtk::Align::Center);
+        let name = gtk::Label::new(None);
+        name.set_xalign(0.5);
+        name.set_justify(gtk::Justification::Center);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        name.set_max_width_chars(14);
+        name.set_lines(1);
+        cell.append(&icon);
+        cell.append(&name);
+        let popover = popover_for_row(&cell);
+        let pos_cell = Rc::new(Cell::new(0u32));
+        positions_setup
+            .borrow_mut()
+            .insert(list_item.as_ptr() as usize, pos_cell.clone());
+        attach_context_gesture(&cell, &popover, pos_cell, selection.clone());
+        list_item.set_child(Some(&cell));
+    });
+    let positions_bind = positions.clone();
+    factory.connect_bind(move |_factory, obj| {
+        let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(info) = list_item
+            .item()
+            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+        else {
+            return;
+        };
+        if let Some(cell) = positions_bind.borrow().get(&(list_item.as_ptr() as usize)) {
+            cell.set(list_item.position());
+        }
+        let Some(cell) = list_item.child() else {
+            return;
+        };
+        let icon = cell
+            .first_child()
+            .and_then(|w| w.downcast::<gtk::Image>().ok())
+            .expect("grid icon");
+        let name = icon
+            .next_sibling()
+            .and_then(|w| w.downcast::<gtk::Label>().ok())
+            .expect("grid name");
+        set_icon_from_info(&icon, &info, 64);
+        name.set_text(&info.display_name());
+    });
+    let positions_teardown = positions;
+    factory.connect_teardown(move |_factory, obj| {
+        if let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() {
+            positions_teardown
+                .borrow_mut()
+                .remove(&(list_item.as_ptr() as usize));
+        }
+    });
+    factory
+}
+
+fn centered(child: &impl IsA<gtk::Widget>, spinner: bool) -> gtk::Box {
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    outer.set_hexpand(true);
+    outer.set_vexpand(true);
+    outer.set_halign(gtk::Align::Center);
+    outer.set_valign(gtk::Align::Center);
+    let inner = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    if spinner {
+        let sp = gtk::Spinner::new();
+        sp.set_size_request(28, 28);
+        sp.start();
+        inner.append(&sp);
+    }
+    inner.append(child);
+    outer.append(&inner);
+    outer
+}
+
+impl Browser {
+    pub fn new(window: Rc<WindowState>, pane_index: usize, session: &TabSession) -> Rc<Self> {
+        let location = gio::File::for_uri(&session.location);
+        let uri = location.uri().to_string();
+        let show_hidden = window.settings.borrow().show_hidden;
+
+        let state = Rc::new(RefCell::new(BrowserState {
+            location: location.clone(),
+            uri,
+            filter: String::new(),
+            sort: session.sort.clone(),
+            view_mode: session.view_mode,
+            show_preview: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+            pending_restore: None,
+            pending_saw_loading: false,
+        }));
+        let filter_state = Rc::new(RefCell::new(FilterState {
+            query: String::new(),
+            show_hidden,
+        }));
+        let sort_state = Rc::new(RefCell::new(session.sort.clone()));
+
+        let dir_list = gtk::DirectoryList::new(Some(ATTRS), None::<&gio::File>);
+        dir_list.set_monitored(true);
+        let custom_filter = gtk::CustomFilter::new(make_filter_func(filter_state.clone()));
+        let filter_model =
+            gtk::FilterListModel::new(Some(dir_list.clone()), Some(custom_filter.clone()));
+        let custom_sorter = gtk::CustomSorter::new(make_sort_func(sort_state.clone()));
+        let sort_model =
+            gtk::SortListModel::new(Some(filter_model.clone()), Some(custom_sorter.clone()));
+        let list_sel = gtk::MultiSelection::new(Some(sort_model.clone()));
+        let grid_sel = gtk::MultiSelection::new(Some(sort_model.clone()));
+
+        let list_factory = build_list_factory(list_sel.clone());
+        let grid_factory = build_grid_factory(grid_sel.clone());
+        let list_view = gtk::ListView::new(Some(list_sel.clone()), Some(list_factory));
+        list_view.set_show_separators(false);
+        list_view.add_css_class("file-view");
+        list_view.add_css_class("tandem-list-view");
+        let grid_view = gtk::GridView::new(Some(grid_sel.clone()), Some(grid_factory));
+        grid_view.add_css_class("file-view");
+        grid_view.add_css_class("tandem-grid-view");
+        grid_view.set_min_columns(1);
+
+        let scrolled_list = gtk::ScrolledWindow::new();
+        scrolled_list.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scrolled_list.set_hexpand(true);
+        scrolled_list.set_vexpand(true);
+        scrolled_list.add_css_class("file-view");
+        scrolled_list.set_child(Some(&list_view));
+        let scrolled_grid = gtk::ScrolledWindow::new();
+        scrolled_grid.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        scrolled_grid.set_hexpand(true);
+        scrolled_grid.set_vexpand(true);
+        scrolled_grid.add_css_class("file-view");
+        scrolled_grid.set_child(Some(&grid_view));
+
+        let view_stack = gtk::Stack::new();
+        view_stack.set_hexpand(true);
+        view_stack.set_vexpand(true);
+        view_stack.add_named(&scrolled_list, Some("list"));
+        view_stack.add_named(&scrolled_grid, Some("grid"));
+        view_stack.set_visible_child_name(session.view_mode.as_str());
+
+        // Status pages.
+        let empty_page = libadwaita::StatusPage::new();
+        empty_page.set_icon_name(Some("folder-open-symbolic"));
+        empty_page.set_title("Folder Is Empty");
+        empty_page.set_description(Some("This folder contains no files."));
+
+        let nomatch_page = libadwaita::StatusPage::new();
+        nomatch_page.set_icon_name(Some("system-search-symbolic"));
+        nomatch_page.set_title("No Results Found");
+        nomatch_page.set_description(Some("No items match the current filter."));
+
+        let error_page = libadwaita::StatusPage::new();
+        error_page.set_icon_name(Some("dialog-warning-symbolic"));
+        error_page.set_title("Location Not Available");
+        error_page.set_description(Some("This location can't be opened."));
+
+        let stack = gtk::Stack::new();
+        stack.set_hexpand(true);
+        stack.set_vexpand(true);
+        stack.add_css_class("file-view");
+        stack.add_css_class("tandem-browser-stack");
+        stack.set_focusable(true);
+
+        let loading_label = gtk::Label::new(Some("Loading…"));
+        loading_label.add_css_class("dim-label");
+        stack.add_named(&centered(&loading_label, true), Some("loading"));
+        stack.add_named(&empty_page, Some("empty"));
+        stack.add_named(&nomatch_page, Some("nomatch"));
+        stack.add_named(&error_page, Some("error"));
+        stack.add_named(&view_stack, Some("view"));
+
+        let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        frame.add_css_class("browser-frame");
+        frame.set_hexpand(true);
+        frame.set_vexpand(true);
+        frame.append(&stack);
+
+        let preview = PreviewPanel::new(window.clone());
+
+        let root = gtk::Overlay::new();
+        root.set_child(Some(&frame));
+        root.add_overlay(&preview.root);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+        preview.root.set_halign(gtk::Align::End);
+        preview.root.set_valign(gtk::Align::Fill);
+        preview.root.set_hexpand(false);
+        preview.root.set_vexpand(true);
+        preview.root.set_margin_top(8);
+        preview.root.set_margin_bottom(8);
+        preview.root.set_margin_end(8);
+        preview.root.set_visible(false);
+
+        let browser = Rc::new(Browser {
+            root,
+            stack,
+            preview,
+            window,
+            pane_index,
+            state,
+            filter_state,
+            sort_state,
+            dir_list,
+            sort_model,
+            custom_filter,
+            custom_sorter,
+            list_sel,
+            grid_sel,
+            view_stack,
+            list_view,
+            grid_view,
+            scrolled_list,
+            scrolled_grid,
+            nomatch_page,
+            error_page,
+            page: RefCell::new(None),
+            mirroring: Cell::new(false),
+            error_buttons: RefCell::new(None),
+        });
+        browser.setup_error_buttons();
+        browser.connect_signals();
+        browser.init();
+        browser
+    }
+
+    fn setup_error_buttons(&self) {
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::Center);
+        buttons.set_margin_top(6);
+        let home_btn = gtk::Button::with_label("Go Home");
+        home_btn.add_css_class("pill");
+        home_btn.add_css_class("suggested-action");
+        let close_btn = gtk::Button::with_label("Close Tab");
+        close_btn.add_css_class("pill");
+        buttons.append(&home_btn);
+        buttons.append(&close_btn);
+        self.error_page.set_child(Some(&buttons));
+        self.error_buttons.replace(Some((home_btn, close_btn)));
+    }
+
+    pub fn set_page(self: &Rc<Self>, page: libadwaita::TabPage) {
+        self.page.replace(Some(page));
+        self.refresh_state();
+    }
+
+    fn init(self: &Rc<Self>) {
+        // Wire error page buttons.
+        if let Some((home_btn, close_btn)) = self.error_buttons.borrow_mut().take() {
+            let weak = Rc::downgrade(self);
+            home_btn.connect_clicked(move |_| {
+                if let Some(browser) = weak.upgrade() {
+                    let home = gio::File::for_path(glib::home_dir());
+                    browser.navigate_file(home, true);
+                }
+            });
+            let weak = Rc::downgrade(self);
+            close_btn.connect_clicked(move |_| {
+                if let Some(browser) = weak.upgrade() {
+                    browser.window.activate("close-tab");
+                }
+            });
+        }
+        // Initial load.
+        self.dir_list.set_file(Some(&self.location()));
+        if self.dir_list.is_loading() {
+            self.state.borrow_mut().pending_saw_loading = true;
+        }
+        self.refresh_state();
+    }
+
+    pub fn location(&self) -> gio::File {
+        self.state.borrow().location.clone()
+    }
+
+    pub fn uri(&self) -> String {
+        self.state.borrow().uri.clone()
+    }
+
+    pub fn display_name(&self) -> String {
+        format::display_name_for_file(&self.location())
+    }
+
+    pub fn is_local_dir(&self) -> bool {
+        self.location().uri_scheme().as_deref() == Some("file") && self.location().path().is_some()
+    }
+
+    pub fn is_in_trash(&self) -> bool {
+        self.location().uri_scheme().as_deref() == Some("trash")
+    }
+
+    pub fn local_path(&self) -> Option<PathBuf> {
+        if self.location().uri_scheme().as_deref() == Some("file") {
+            self.location().path()
+        } else {
+            None
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.state.borrow().back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.state.borrow().forward.is_empty()
+    }
+
+    pub fn can_go_up(&self) -> bool {
+        if self.is_in_trash() {
+            return false;
+        }
+        self.location().parent().is_some()
+    }
+
+    pub fn crumbs(&self) -> Vec<Crumb> {
+        format::breadcrumbs_for_file(&self.location())
+    }
+
+    pub fn filter_text(&self) -> String {
+        self.state.borrow().filter.clone()
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        self.state.borrow().view_mode
+    }
+
+    pub fn sort_spec(&self) -> SortSpec {
+        self.state.borrow().sort.clone()
+    }
+
+    pub fn show_preview(&self) -> bool {
+        self.state.borrow().show_preview
+    }
+
+    fn active_sel(&self) -> gtk::MultiSelection {
+        match self.state.borrow().view_mode {
+            ViewMode::List => self.list_sel.clone(),
+            ViewMode::Grid => self.grid_sel.clone(),
+        }
+    }
+
+    fn active_scroll(&self) -> gtk::ScrolledWindow {
+        match self.state.borrow().view_mode {
+            ViewMode::List => self.scrolled_list.clone(),
+            ViewMode::Grid => self.scrolled_grid.clone(),
+        }
+    }
+
+    pub fn selection_count(&self) -> usize {
+        self.active_sel().selection().size() as usize
+    }
+
+    pub fn selected_infos(&self) -> Vec<gio::FileInfo> {
+        let sel = self.active_sel();
+        let bits = sel.selection();
+        let mut out = Vec::new();
+        for i in 0..bits.size() {
+            let pos = bits.nth(i as u32);
+            if let Some(info) = self
+                .sort_model
+                .item(pos)
+                .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+            {
+                out.push(info);
+            }
+        }
+        out
+    }
+
+    pub fn selected_files(&self) -> Vec<gio::File> {
+        self.selected_infos()
+            .iter()
+            .filter_map(|info| self.file_for_info(info))
+            .collect()
+    }
+
+    pub fn file_for_info(&self, info: &gio::FileInfo) -> Option<gio::File> {
+        if let Some(obj) = info.attribute_object("standard::file")
+            && let Ok(file) = obj.downcast::<gio::File>()
+        {
+            return Some(file);
+        }
+        let name = info.name();
+        if name.as_os_str().is_empty() {
+            return None;
+        }
+        Some(self.location().resolve_relative_path(name))
+    }
+
+    pub fn status_text(&self) -> String {
+        let st = self.state.borrow();
+        let loading = self.dir_list.is_loading();
+        let shown = self.sort_model.n_items();
+        let base = self.dir_list.n_items();
+        let selected = self.selection_count();
+        if loading && shown == 0 {
+            return "Loading…".to_string();
+        }
+        let mut text = if !st.filter.trim().is_empty() {
+            format!("{} of {} items match “{}”", shown, base, st.filter.trim())
+        } else {
+            format!("{} item{}", shown, if shown == 1 { "" } else { "s" })
+        };
+        if loading {
+            text.push_str(" · Loading…");
+        }
+        if selected > 0 {
+            text.push_str(&format!(" · {selected} selected"));
+        }
+        text
+    }
+
+    fn capture_history_entry(&self) -> HistoryEntry {
+        let st = self.state.borrow();
+        let selected_uri = self
+            .selected_infos()
+            .first()
+            .and_then(|info| self.file_for_info(info))
+            .map(|f| f.uri().to_string());
+        let adj = self.active_scroll().vadjustment();
+        let max = (adj.upper() - adj.page_size()).max(0.0);
+        let scroll = if max > 0.0 {
+            (adj.value() / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        HistoryEntry {
+            uri: st.uri.clone(),
+            selected_uri,
+            scroll,
+        }
+    }
+
+    pub fn navigate_uri(self: &Rc<Self>, uri: &str, record: bool) {
+        let file = gio::File::for_uri(uri);
+        self.navigate_file(file, record);
+    }
+
+    pub fn navigate_target(self: &Rc<Self>, target: LocationTarget, record: bool) {
+        let file = match target {
+            LocationTarget::Path(path) => gio::File::for_path(path),
+            LocationTarget::Uri(uri) => gio::File::for_uri(&uri),
+        };
+        self.navigate_file(file, record);
+    }
+
+    pub fn navigate_file(self: &Rc<Self>, target: gio::File, record: bool) {
+        let new_uri = target.uri().to_string();
+        let current_uri = self.state.borrow().uri.clone();
+        if new_uri == current_uri {
+            self.apply_filter_value(String::new(), false);
+            self.reload();
+            return;
+        }
+        if record {
+            let entry = self.capture_history_entry();
+            let mut st = self.state.borrow_mut();
+            st.back.push(entry);
+            st.forward.clear();
+        }
+        self.set_location(target, None);
+    }
+
+    fn set_location(self: &Rc<Self>, target: gio::File, restore: Option<PendingRestore>) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.location = target.clone();
+            st.uri = target.uri().to_string();
+            st.filter.clear();
+            st.pending_restore = restore;
+            st.pending_saw_loading = false;
+        }
+        self.filter_state.borrow_mut().query.clear();
+        self.reapply_filter();
+        self.mirroring.set(true);
+        self.list_sel.unselect_all();
+        self.grid_sel.unselect_all();
+        self.mirroring.set(false);
+        self.dir_list.set_file(Some(&target));
+        if self.dir_list.is_loading() {
+            self.state.borrow_mut().pending_saw_loading = true;
+        }
+        self.preview.show_items(&[]);
+        self.refresh_state();
+        self.focus_view();
+    }
+
+    fn reload(self: &Rc<Self>) {
+        let target = self.location();
+        self.dir_list.set_file(None::<&gio::File>);
+        self.dir_list.set_file(Some(&target));
+        self.refresh_state();
+    }
+
+    pub fn go_back(self: &Rc<Self>) {
+        let current = self.capture_history_entry();
+        let entry = {
+            let mut st = self.state.borrow_mut();
+            let Some(entry) = st.back.pop() else {
+                return;
+            };
+            st.forward.push(current);
+            entry
+        };
+        self.restore_history(entry);
+    }
+
+    pub fn go_forward(self: &Rc<Self>) {
+        let current = self.capture_history_entry();
+        let entry = {
+            let mut st = self.state.borrow_mut();
+            let Some(entry) = st.forward.pop() else {
+                return;
+            };
+            st.back.push(current);
+            entry
+        };
+        self.restore_history(entry);
+    }
+
+    fn restore_history(self: &Rc<Self>, entry: HistoryEntry) {
+        let target = gio::File::for_uri(&entry.uri);
+        let restore = PendingRestore {
+            selected_uri: entry.selected_uri,
+            scroll: entry.scroll,
+        };
+        self.set_location(target, Some(restore));
+    }
+
+    pub fn go_up(self: &Rc<Self>) {
+        if let Some(parent) = self.location().parent() {
+            self.navigate_file(parent, true);
+        }
+    }
+
+    pub fn focus_view(&self) {
+        let visible = self.stack.visible_child_name();
+        if visible.as_deref() == Some("view") {
+            match self.state.borrow().view_mode {
+                ViewMode::List => {
+                    self.list_view.grab_focus();
+                }
+                ViewMode::Grid => {
+                    self.grid_view.grab_focus();
+                }
+            }
+        } else {
+            self.stack.grab_focus();
+        }
+    }
+
+    fn sync_preview(&self) {
+        if !self.state.borrow().show_preview {
+            return;
+        }
+        let items: Vec<(gio::FileInfo, gio::File)> = self
+            .selected_infos()
+            .into_iter()
+            .filter_map(|info| self.file_for_info(&info).map(|f| (info, f)))
+            .collect();
+        self.preview.show_items(&items);
+    }
+
+    fn select_single_pos(&self, pos: u32) {
+        self.mirroring.set(true);
+        self.list_sel.select_item(pos, true);
+        self.grid_sel.select_item(pos, true);
+        self.mirroring.set(false);
+        self.sync_preview();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    fn scroll_to_pos(&self, pos: u32) {
+        match self.state.borrow().view_mode {
+            ViewMode::List => {
+                self.list_view
+                    .scroll_to(pos, gtk::ListScrollFlags::NONE, None);
+            }
+            ViewMode::Grid => {
+                self.grid_view
+                    .scroll_to(pos, gtk::ListScrollFlags::NONE, None);
+            }
+        }
+    }
+
+    fn first_selected_pos(&self) -> Option<u32> {
+        let bits = self.active_sel().selection();
+        if bits.is_empty() {
+            None
+        } else {
+            Some(bits.nth(0))
+        }
+    }
+
+    pub fn select_all(&self) {
+        self.mirroring.set(true);
+        self.list_sel.select_all();
+        self.grid_sel.select_all();
+        self.mirroring.set(false);
+        self.sync_preview();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    fn find_pos_by_uri(&self, target_uri: &str) -> Option<u32> {
+        let n = self.sort_model.n_items();
+        for pos in 0..n {
+            let Some(info) = self
+                .sort_model
+                .item(pos)
+                .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+            else {
+                continue;
+            };
+            if let Some(file) = self.file_for_info(&info)
+                && file.uri().as_str() == target_uri
+            {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    fn try_apply_pending_restore(&self) {
+        let pending = self.state.borrow().pending_restore.clone();
+        let Some(pending) = pending else { return };
+        if self.dir_list.is_loading() {
+            return;
+        }
+        let base_n = self.dir_list.n_items();
+        if base_n == 0 && !self.state.borrow().pending_saw_loading {
+            return;
+        }
+        if let Some(sel_uri) = &pending.selected_uri
+            && let Some(pos) = self.find_pos_by_uri(sel_uri)
+        {
+            self.select_single_pos(pos);
+            self.scroll_to_pos(pos);
+            self.state.borrow_mut().pending_restore = None;
+            return;
+        }
+        let adj = self.active_scroll().vadjustment();
+        let max = (adj.upper() - adj.page_size()).max(0.0);
+        if max > 0.0 {
+            adj.set_value(pending.scroll * max);
+        }
+        self.state.borrow_mut().pending_restore = None;
+    }
+
+    pub fn activate_pos(self: &Rc<Self>, pos: u32) {
+        let Some(info) = self
+            .sort_model
+            .item(pos)
+            .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+        else {
+            return;
+        };
+        let Some(file) = self.file_for_info(&info) else {
+            return;
+        };
+        if info.file_type() == gio::FileType::Directory {
+            self.navigate_file(file, true);
+            return;
+        }
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        let window = self.window.clone();
+        let name = info.display_name().to_string();
+        launcher.launch(
+            Some(&self.window.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Err(err) = result {
+                    window.toast(&format!("Couldn't open “{name}”: {}", err.message()));
+                }
+            },
+        );
+    }
+
+    pub fn activate_selected(self: &Rc<Self>) {
+        if self.stack.visible_child_name().as_deref() != Some("view") {
+            return;
+        }
+        if let Some(pos) = self.first_selected_pos() {
+            self.activate_pos(pos);
+        } else if self.sort_model.n_items() > 0 {
+            self.activate_pos(0);
+        }
+    }
+
+    fn reapply_filter(&self) {
+        self.custom_filter
+            .set_filter_func(make_filter_func(self.filter_state.clone()));
+    }
+
+    fn apply_filter_value(self: &Rc<Self>, query: String, select_first: bool) {
+        self.state.borrow_mut().filter = query.clone();
+        self.filter_state.borrow_mut().query = query;
+        self.reapply_filter();
+        if select_first && !self.state.borrow().filter.is_empty() && self.sort_model.n_items() > 0 {
+            self.select_single_pos(0);
+            self.scroll_to_pos(0);
+        } else {
+            self.sync_preview();
+        }
+        self.refresh_state();
+    }
+
+    pub fn type_char(self: &Rc<Self>, c: char) {
+        if c.is_control() {
+            return;
+        }
+        let mut query = self.state.borrow().filter.clone();
+        query.push(c);
+        self.apply_filter_value(query, true);
+    }
+
+    pub fn filter_backspace(self: &Rc<Self>) {
+        let mut query = self.state.borrow().filter.clone();
+        if query.pop().is_some() {
+            self.apply_filter_value(query, true);
+        }
+    }
+
+    pub fn apply_filter_from_entry(self: &Rc<Self>, text: &str) {
+        if self.state.borrow().filter == text {
+            return;
+        }
+        self.apply_filter_value(text.to_string(), true);
+    }
+
+    pub fn clear_filter(self: &Rc<Self>, focus: bool) {
+        if self.state.borrow().filter.is_empty() {
+            if focus {
+                self.focus_view();
+            }
+            return;
+        }
+        self.apply_filter_value(String::new(), false);
+        if focus {
+            self.focus_view();
+        }
+    }
+
+    /// Esc in the file view: clear filter, else close preview, else close terminal.
+    pub fn escape_from_view(self: &Rc<Self>) {
+        if !self.state.borrow().filter.is_empty() {
+            self.clear_filter(true);
+        } else if self.state.borrow().show_preview {
+            self.toggle_preview();
+        } else {
+            self.window.activate("toggle-terminal");
+        }
+    }
+
+    pub fn toggle_preview(self: &Rc<Self>) {
+        let show = !self.state.borrow().show_preview;
+        self.set_preview_visible(show);
+    }
+
+    pub fn set_preview_visible(self: &Rc<Self>, show: bool) {
+        self.state.borrow_mut().show_preview = show;
+        self.preview.root.set_visible(show);
+        if show {
+            self.sync_preview();
+        } else {
+            self.preview.show_items(&[]);
+        }
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+        self.focus_view();
+    }
+
+    pub fn set_view_mode(self: &Rc<Self>, mode: ViewMode) {
+        if self.state.borrow().view_mode == mode {
+            return;
+        }
+        self.state.borrow_mut().view_mode = mode;
+        self.view_stack.set_visible_child_name(mode.as_str());
+        if let Some(pos) = self.first_selected_pos() {
+            self.scroll_to_pos(pos);
+        }
+        self.focus_view();
+        self.refresh_state();
+    }
+
+    pub fn toggle_view_mode(self: &Rc<Self>) {
+        let next = match self.state.borrow().view_mode {
+            ViewMode::List => ViewMode::Grid,
+            ViewMode::Grid => ViewMode::List,
+        };
+        self.set_view_mode(next);
+    }
+
+    pub fn set_sort_key(self: &Rc<Self>, key: SortKey) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.sort.key = key;
+            *self.sort_state.borrow_mut() = st.sort.clone();
+        }
+        self.reapply_sort();
+        self.refresh_state();
+    }
+
+    pub fn set_sort_ascending(self: &Rc<Self>, ascending: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.sort.ascending = ascending;
+            *self.sort_state.borrow_mut() = st.sort.clone();
+        }
+        self.reapply_sort();
+        self.refresh_state();
+    }
+
+    pub fn set_folders_first(self: &Rc<Self>, folders_first: bool) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.sort.folders_first = folders_first;
+            *self.sort_state.borrow_mut() = st.sort.clone();
+        }
+        self.reapply_sort();
+        self.refresh_state();
+    }
+
+    fn reapply_sort(&self) {
+        self.custom_sorter
+            .set_sort_func(make_sort_func(self.sort_state.clone()));
+    }
+
+    pub fn refresh_hidden(&self) {
+        self.filter_state.borrow_mut().show_hidden = self.window.settings.borrow().show_hidden;
+        self.reapply_filter();
+        self.refresh_state();
+    }
+
+    pub fn reveal_path(self: &Rc<Self>, path: &Path) {
+        let uri = gio::File::for_path(path).uri().to_string();
+        self.reveal_uri_from(path.to_path_buf(), uri, 10);
+    }
+
+    fn reveal_uri_from(self: &Rc<Self>, _path: PathBuf, uri: String, attempts_left: u32) {
+        if let Some(pos) = self.find_pos_by_uri(&uri) {
+            self.select_single_pos(pos);
+            self.scroll_to_pos(pos);
+            self.focus_view();
+            return;
+        }
+        if attempts_left > 0 {
+            let browser = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+                browser.reveal_uri_from(PathBuf::new(), uri, attempts_left - 1);
+            });
+        }
+    }
+
+    fn sync_toolbar_ui(&self) {
+        if self.window.panes.get().is_some() {
+            self.window.pane(self.pane_index).sync_toolbar();
+        }
+    }
+
+    fn refresh_state(&self) {
+        let loading = self.dir_list.is_loading();
+        let err = self.dir_list.error();
+        let base_n = self.dir_list.n_items();
+        let shown_n = self.sort_model.n_items();
+        let filter = self.state.borrow().filter.clone();
+        let page_name = if let Some(err) = &err {
+            self.error_page.set_description(Some(err.message()));
+            "error"
+        } else if loading && base_n == 0 && shown_n == 0 {
+            "loading"
+        } else if base_n == 0 {
+            "empty"
+        } else if shown_n == 0 {
+            if filter.trim().is_empty() {
+                self.nomatch_page.set_title("All Files Are Hidden");
+                self.nomatch_page.set_description(Some(
+                    "Hidden files are not shown. Press Ctrl+H to show them.",
+                ));
+            } else {
+                self.nomatch_page.set_title("No Results Found");
+                self.nomatch_page.set_description(Some(&format!(
+                    "No items match “{}” in this folder.",
+                    filter.trim()
+                )));
+            }
+            "nomatch"
+        } else {
+            "view"
+        };
+        let was_visible = self.stack.visible_child_name();
+        if was_visible.as_deref() != Some(page_name) {
+            self.stack.set_visible_child_name(page_name);
+        }
+        if page_name == "view" && self.stack.has_focus() {
+            self.focus_view();
+        }
+        if let Some(page) = self.page.borrow().as_ref() {
+            page.set_title(&self.display_name());
+            let icon_name = if self.is_in_trash() {
+                "user-trash-symbolic"
+            } else if self.location().uri_scheme().as_deref() == Some("file") {
+                "folder-symbolic"
+            } else {
+                "folder-remote-symbolic"
+            };
+            let icon = gio::ThemedIcon::new(icon_name);
+            page.set_icon(Some(&icon));
+            page.set_loading(loading);
+            let tooltip = match self.location().path() {
+                Some(p) => format::shorten_home(&p),
+                None => self.uri(),
+            };
+            page.set_tooltip(&tooltip);
+        }
+        self.try_apply_pending_restore();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    fn connect_signals(self: &Rc<Self>) {
+        // Model state → refresh.
+        {
+            let weak = Rc::downgrade(self);
+            self.dir_list.connect_loading_notify(move |dl| {
+                if let Some(b) = weak.upgrade() {
+                    if dl.is_loading() {
+                        b.state.borrow_mut().pending_saw_loading = true;
+                    }
+                    b.refresh_state();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.dir_list.connect_error_notify(move |_| {
+                if let Some(b) = weak.upgrade() {
+                    b.refresh_state();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.dir_list.connect_items_changed(move |_, _, _, _| {
+                if let Some(b) = weak.upgrade() {
+                    b.refresh_state();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.sort_model.connect_items_changed(move |_, _, _, _| {
+                if let Some(b) = weak.upgrade() {
+                    b.refresh_state();
+                }
+            });
+        }
+        // Selection mirrored between list and grid views.
+        {
+            let weak = Rc::downgrade(self);
+            self.list_sel.connect_selection_changed(move |sel, _, _| {
+                if let Some(b) = weak.upgrade() {
+                    b.on_selection_changed(sel, true);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.grid_sel.connect_selection_changed(move |sel, _, _| {
+                if let Some(b) = weak.upgrade() {
+                    b.on_selection_changed(sel, false);
+                }
+            });
+        }
+        // Activation (double click / Enter from the view itself).
+        {
+            let weak = Rc::downgrade(self);
+            self.list_view.connect_activate(move |_, pos| {
+                if let Some(b) = weak.upgrade() {
+                    b.activate_pos(pos);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.grid_view.connect_activate(move |_, pos| {
+                if let Some(b) = weak.upgrade() {
+                    b.activate_pos(pos);
+                }
+            });
+        }
+        // Clicking blank space in the views does not clear selection; clicking
+        // the stack area focuses the current view for keyboard shortcuts.
+        {
+            let weak = Rc::downgrade(self);
+            let click = gtk::GestureClick::new();
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.connect_pressed(move |_, _, _, _| {
+                if let Some(b) = weak.upgrade()
+                    && b.stack.visible_child_name().as_deref() != Some("view")
+                {
+                    b.stack.grab_focus();
+                }
+            });
+            self.stack.add_controller(click);
+        }
+    }
+
+    fn on_selection_changed(&self, sel: &gtk::MultiSelection, from_list: bool) {
+        if self.mirroring.get() {
+            return;
+        }
+        let bits = sel.selection();
+        self.mirroring.set(true);
+        let other = if from_list {
+            self.grid_sel.clone()
+        } else {
+            self.list_sel.clone()
+        };
+        other.unselect_all();
+        if !bits.is_empty() {
+            let all = gtk::Bitset::new_range(0, other.n_items());
+            other.set_selection(&bits, &all);
+        }
+        self.mirroring.set(false);
+        self.sync_preview();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+}

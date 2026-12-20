@@ -477,9 +477,10 @@ pub fn copy_into_dir(
     if fs::symlink_metadata(&dest).is_ok() {
         match resolve_conflict(ctx, src, &dest, is_dir, dest_dir, &name)? {
             None => {
-                let mut stats = TransferStats::default();
-                stats.items_skipped = 1;
-                return Ok(stats);
+                return Ok(TransferStats {
+                    items_skipped: 1,
+                    ..TransferStats::default()
+                });
             }
             Some(choice) => {
                 replace = choice == dest;
@@ -571,9 +572,10 @@ pub fn move_into_dir(
     if exists {
         match resolve_conflict(ctx, src, &dest, is_dir, dest_dir, &name)? {
             None => {
-                let mut stats = TransferStats::default();
-                stats.items_skipped = 1;
-                return Ok(stats);
+                return Ok(TransferStats {
+                    items_skipped: 1,
+                    ..TransferStats::default()
+                });
             }
             Some(choice) => {
                 replace = choice == dest;
