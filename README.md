@@ -66,6 +66,12 @@ scripts/build-deb.sh                       # cargo build --release + dpkg-deb
 sudo apt install ./dist/tandem_0.4.0_amd64.deb
 ```
 
+Without sudo, `scripts/install-local.sh` builds the release binary and installs
+the launcher, icon and metainfo under `~/.local` (`~/.local/bin/tandem`,
+`~/.local/share/applications/dev.tandem.Tandem.desktop`,
+`~/.local/share/icons/hicolor/scalable/apps/dev.tandem.Tandem.svg`) so Tandem
+appears in the Ubuntu app grid.
+
 The script stages and builds `dist/tandem_<version>_<arch>.deb` (ignored by git)
 with:
 
