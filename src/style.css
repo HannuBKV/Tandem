@@ -157,3 +157,13 @@ button.sidebar-section-header {
 .flat-results row:nth-child(odd) {
   background: alpha(currentColor, 0.03);
 }
+
+/* Resizable sidebar handle */
+paned.tandem-sidebar-paned > separator {
+  min-width: 5px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+paned.tandem-sidebar-paned > separator:hover {
+  background: alpha(currentColor, 0.14);
+}

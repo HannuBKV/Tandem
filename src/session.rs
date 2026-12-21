@@ -145,8 +145,15 @@ pub struct Settings {
     /// Vim-style navigation keys (j/k/h/l, gg, G, /, :, u) in the file view.
     #[serde(default)]
     pub vim_keys: bool,
+    /// Sidebar width in pixels (clamped when applied).
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: i32,
     /// Bookmarked locations as GIO URIs.
     pub bookmarks: Vec<String>,
+}
+
+pub fn default_sidebar_width() -> i32 {
+    220
 }
 
 impl Default for Settings {
@@ -156,6 +163,7 @@ impl Default for Settings {
             sidebar_visible: true,
             tandem: true,
             vim_keys: false,
+            sidebar_width: default_sidebar_width(),
             bookmarks: Vec::new(),
         }
     }
@@ -339,6 +347,7 @@ mod tests {
             sidebar_visible: false,
             tandem: false,
             vim_keys: true,
+            sidebar_width: 340,
             bookmarks: vec!["file:///home/hannu/3Dmodels".into()],
         };
         save_settings_to(dir.path(), &settings).unwrap();
@@ -361,6 +370,7 @@ mod tests {
         assert!(!loaded.sidebar_visible);
         assert!(loaded.tandem);
         assert!(loaded.bookmarks.is_empty());
+        assert_eq!(loaded.sidebar_width, default_sidebar_width());
     }
 
     #[test]

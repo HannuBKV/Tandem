@@ -38,6 +38,8 @@ pub struct WindowState {
     pub toast_overlay: libadwaita::ToastOverlay,
     pub toolbar: libadwaita::ToolbarView,
     pub paned: gtk::Paned,
+    /// Outer horizontal split: sidebar | two-pane content.
+    pub sidebar_paned: gtk::Paned,
     pub sidebar: OnceCell<Rc<Sidebar>>,
     pub panes: OnceCell<[Rc<Pane>; 2]>,
     pub transfer: OnceCell<Rc<TransferManager>>,
@@ -58,7 +60,11 @@ pub struct WindowState {
     user_actions: RefCell<Vec<UserAction>>,
     undo_stack: RefCell<Vec<UndoOp>>,
     vim_last_g: Cell<Option<Instant>>,
+    sidebar_save_source: RefCell<Option<glib::SourceId>>,
 }
+
+pub const SIDEBAR_MIN_WIDTH: i32 = 160;
+pub const SIDEBAR_MAX_WIDTH: i32 = 560;
 
 #[derive(Clone)]
 struct LinkedTabs {
@@ -127,9 +133,14 @@ impl WindowState {
         header.pack_end(&menu_btn);
         toolbar.add_top_bar(&header);
 
-        let main_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        main_box.set_hexpand(true);
-        main_box.set_vexpand(true);
+        let sidebar_paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        sidebar_paned.add_css_class("tandem-sidebar-paned");
+        sidebar_paned.set_hexpand(true);
+        sidebar_paned.set_vexpand(true);
+        sidebar_paned.set_resize_start_child(false);
+        sidebar_paned.set_shrink_start_child(false);
+        sidebar_paned.set_resize_end_child(true);
+        sidebar_paned.set_shrink_end_child(false);
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.set_hexpand(true);
         paned.set_vexpand(true);
@@ -144,6 +155,7 @@ impl WindowState {
             toast_overlay: toast_overlay.clone(),
             toolbar: toolbar.clone(),
             paned: paned.clone(),
+            sidebar_paned: sidebar_paned.clone(),
             sidebar: OnceCell::new(),
             panes: OnceCell::new(),
             transfer: OnceCell::new(),
@@ -163,14 +175,23 @@ impl WindowState {
             user_actions: RefCell::new(actions::load_actions()),
             undo_stack: RefCell::new(Vec::new()),
             vim_last_g: Cell::new(None),
+            sidebar_save_source: RefCell::new(None),
         });
 
         // Sidebar.
         let sidebar = Sidebar::new(ws.clone());
         let _ = ws.sidebar.set(sidebar.clone());
         sidebar.root.set_visible(sidebar_visible);
-        main_box.append(&sidebar.root);
-        main_box.append(&paned);
+        sidebar_paned.set_end_child(Some(&paned));
+        let initial_sidebar_width = ws
+            .settings
+            .borrow()
+            .sidebar_width
+            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        sidebar_paned.set_position(initial_sidebar_width);
+        if sidebar_visible {
+            sidebar_paned.set_start_child(Some(&sidebar.root));
+        }
 
         // Panes.
         let pane0 = Pane::new(ws.clone(), 0, &initial_session.panes[0]);
@@ -184,13 +205,23 @@ impl WindowState {
         let _ = ws.transfer.set(transfer.clone());
         toolbar.add_bottom_bar(&transfer.root);
 
-        toolbar.set_content(Some(&main_box));
+        toolbar.set_content(Some(&sidebar_paned));
         toast_overlay.set_child(Some(&toolbar));
         window.set_content(Some(&toast_overlay));
 
         let _ = ws.quickjump.set(QuickSwitcher::new(&ws.toolbar));
         ws.register_actions(show_hidden, sidebar_visible);
         ws.install_key_controller();
+
+        // Persist sidebar width after drags (debounced).
+        {
+            let weak = Rc::downgrade(&ws);
+            sidebar_paned.connect_position_notify(move |paned| {
+                if let Some(ws) = weak.upgrade() {
+                    ws.on_sidebar_position_changed(paned.position());
+                }
+            });
+        }
 
         // Sidebar toggle button.
         {
@@ -849,6 +880,19 @@ impl WindowState {
         };
         if let Some(sidebar) = self.sidebar.get() {
             sidebar.root.set_visible(visible);
+            if visible {
+                if self.sidebar_paned.start_child().is_none() {
+                    let width = self
+                        .settings
+                        .borrow()
+                        .sidebar_width
+                        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                    self.sidebar_paned.set_start_child(Some(&sidebar.root));
+                    self.sidebar_paned.set_position(width);
+                }
+            } else {
+                self.sidebar_paned.set_start_child(None::<&gtk::Widget>);
+            }
         }
         if self.sidebar_btn.is_active() != visible {
             self.sidebar_btn.set_active(visible);
@@ -857,6 +901,31 @@ impl WindowState {
             self.save_settings();
         }
         self.update_actions();
+    }
+
+    fn on_sidebar_position_changed(self: &Rc<Self>, position: i32) {
+        if !self.settings.borrow().sidebar_visible || self.sidebar_paned.start_child().is_none() {
+            return;
+        }
+        let width = position.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        {
+            let mut settings = self.settings.borrow_mut();
+            if settings.sidebar_width == width {
+                return;
+            }
+            settings.sidebar_width = width;
+        }
+        if let Some(id) = self.sidebar_save_source.borrow_mut().take() {
+            id.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            if let Some(ws) = weak.upgrade() {
+                ws.sidebar_save_source.borrow_mut().take();
+                ws.save_settings();
+            }
+        });
+        self.sidebar_save_source.borrow_mut().replace(id);
     }
 
     fn apply_tandem_visibility(&self) {

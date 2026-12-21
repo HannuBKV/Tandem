@@ -48,7 +48,7 @@ impl Sidebar {
     pub fn new(window: Rc<WindowState>) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("tandem-sidebar");
-        root.set_size_request(200, -1);
+        root.set_size_request(160, -1);
         root.set_vexpand(true);
 
         let scrolled = gtk::ScrolledWindow::new();

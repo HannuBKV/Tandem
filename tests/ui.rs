@@ -820,6 +820,45 @@ fn v01_acceptance_scenarios_with_ui() {
         std::env::remove_var("TANDEM_HERMES");
     }
 
+    // Sidebar is drag-resizable via a GtkPaned and remembers its width.
+    ws3.set_sidebar_visible(true);
+    assert!(
+        pump_until(Duration::from_secs(2), || {
+            ws3.sidebar_paned.start_child().is_some()
+        }),
+        "sidebar paned has no start child when visible"
+    );
+    ws3.sidebar_paned.set_position(310);
+    assert!(
+        pump_until(Duration::from_secs(2), || {
+            ws3.settings.borrow().sidebar_width == 310
+        }),
+        "sidebar width not tracked: {}",
+        ws3.settings.borrow().sidebar_width
+    );
+    assert!(
+        pump_until(Duration::from_secs(3), || {
+            session::load_settings_from(&tandem_dir).sidebar_width == 310
+        }),
+        "sidebar width not saved to settings.json: {}",
+        fs::read_to_string(tandem_dir.join("settings.json")).unwrap_or_default()
+    );
+    ws3.set_sidebar_visible(false);
+    assert!(
+        ws3.sidebar_paned.start_child().is_none(),
+        "sidebar paned should drop its start child when hidden"
+    );
+    ws3.set_sidebar_visible(true);
+    assert!(
+        ws3.sidebar_paned.start_child().is_some(),
+        "sidebar should come back when shown"
+    );
+    assert_eq!(
+        ws3.sidebar_paned.position(),
+        310,
+        "sidebar width should be restored after toggling visibility"
+    );
+
     let _ = std::any::type_name::<gtk::Widget>();
 }
 

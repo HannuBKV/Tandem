@@ -51,7 +51,7 @@ appear as an X11 client.
 
 Configuration and session data live in the XDG config directory:
 
-- `~/.config/tandem/settings.json` — hidden files, sidebar, tandem mode, bookmarks
+- `~/.config/tandem/settings.json` — hidden files, sidebar visibility and width, tandem mode, Vim navigation, bookmarks
 - `~/.config/tandem/session.json` — window size, pane split, panes, tabs, active pane/tab, view mode, sort, pin state
 - `~/.config/tandem/workspaces.json` — saved workspaces (name → panes, active pane, split position)
 - `~/.config/tandem/shortcuts.json` — custom keyboard shortcut overrides written by **Customize Shortcuts…**
@@ -95,10 +95,12 @@ icon theme.
 
 - **Dual-pane browsing** — resizable split view with independent tabs per pane
   (pinning, history with selection/scroll restore, list/grid views, sorting,
-  hidden-file toggle and instant type-to-filter). Breadcrumbs and an editable
-  location bar (`~`, relative paths, absolute paths, URIs), recovery pages for
-  missing or permission-denied folders, and a **Tandem** toggle (F8) that
-  collapses to a single column while the hidden pane keeps its tabs alive.
+  hidden-file toggle and instant type-to-filter). The sidebar can be dragged
+  wider or narrower (F9 hides/shows it) and remembers its width. Breadcrumbs
+  and an editable location bar (`~`, relative paths, absolute paths, URIs),
+  recovery pages for missing or permission-denied folders, and a **Tandem**
+  toggle (F8) that collapses to a single column while the hidden pane keeps its
+  tabs alive.
 - **Safe, reviewable file operations** — copy/move to the opposite pane
   (F5/F6), rename, new folder and Trash with progress, cancel and an explicit
   Replace / Skip / Keep Both / Cancel conflict dialog ("Apply to all"). Copies
