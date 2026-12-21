@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Tandem
+Comment=A dual-pane file manager for GNOME
+Exec=tandem
+Icon=dev.tandem.Tandem
+Terminal=false
+Type=Application
+Categories=System;FileTools;FileManager;GTK;
+Keywords=files;file manager;dual pane;tandem;explorer;
+StartupNotify=true

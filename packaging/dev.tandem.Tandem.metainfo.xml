@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.tandem.Tandem</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Tandem</name>
+  <summary>A dual-pane file manager for GNOME</summary>
+  <developer id="dev.tandem">
+    <name>Tandem contributors</name>
+  </developer>
+  <description>
+    <p>Tandem is a native dual-pane file manager for GNOME written in Rust with GTK 4 and Libadwaita. Left and right panes are independent, so an asset folder and a project folder can be worked on side by side.</p>
+    <ul>
+      <li>Independent tabs, history, filters and view modes per pane</li>
+      <li>List and grid views with sorting, hidden-file toggle and instant filename filtering</li>
+      <li>Preview images and text, inspect file details, open files with default applications</li>
+      <li>Per-tab terminal started in the tab's folder</li>
+      <li>New folder, rename, copy, move and Trash with progress, cancellation and explicit conflict choices</li>
+      <li>Tandem toggle to collapse the window to a single column</li>
+      <li>Session and preferences restore</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.tandem.Tandem.desktop</launchable>
+  <url type="homepage">https://github.com/HannuBKV/Tandem</url>
+  <url type="bugtracker">https://github.com/HannuBKV/Tandem/issues</url>
+  <releases>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>First release: local daily workflow with dual panes, tabs, previews, terminal, file management, session restore, tandem toggle and new-folder button.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

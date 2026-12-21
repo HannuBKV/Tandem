@@ -662,6 +662,36 @@ impl Browser {
         Some(self.location().resolve_relative_path(name))
     }
 
+    /// Number of items currently visible in the view (after hidden/filter/sort).
+    pub fn item_count(&self) -> u32 {
+        self.sort_model.n_items()
+    }
+
+    /// Number of entries the directory list reports (including hidden ones).
+    pub fn base_count(&self) -> u32 {
+        self.dir_list.n_items()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.dir_list.is_loading()
+    }
+
+    pub fn error_text(&self) -> Option<String> {
+        self.dir_list.error().map(|err| err.message().to_string())
+    }
+
+    /// Display names of the visible items in current sort order.
+    pub fn item_names(&self) -> Vec<String> {
+        (0..self.sort_model.n_items())
+            .filter_map(|i| {
+                self.sort_model
+                    .item(i)
+                    .and_then(|o| o.downcast::<gio::FileInfo>().ok())
+                    .map(|info| info.display_name().to_string())
+            })
+            .collect()
+    }
+
     pub fn status_text(&self) -> String {
         let st = self.state.borrow();
         let loading = self.dir_list.is_loading();

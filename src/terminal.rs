@@ -166,6 +166,10 @@ impl TerminalPane {
         );
     }
 
+    pub fn child_pid(&self) -> Option<glib::Pid> {
+        self.state.borrow().child
+    }
+
     pub fn grab_terminal_focus(&self) {
         if self.root.visible_child_name().as_deref() == Some("terminal") {
             self.terminal.grab_focus();

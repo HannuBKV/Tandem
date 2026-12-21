@@ -52,6 +52,29 @@ Configuration and session data live in the XDG config directory:
 
 Both are written atomically (temp file + rename) and are ignored when corrupt.
 
+## Packaging (.deb)
+
+```bash
+scripts/build-deb.sh                       # cargo build --release + dpkg-deb
+sudo apt install ./dist/tandem_0.1.0_amd64.deb
+```
+
+The script stages and builds `dist/tandem_<version>_<arch>.deb` (ignored by git)
+with:
+
+- `/usr/bin/tandem`
+- `/usr/share/applications/dev.tandem.Tandem.desktop`
+- `/usr/share/icons/hicolor/scalable/apps/dev.tandem.Tandem.svg`
+- `/usr/share/metainfo/dev.tandem.Tandem.metainfo.xml`
+- `/usr/share/doc/tandem/{README.md,LICENSE.md,copyright}`
+
+Runtime dependencies: `libgtk-4-1`, `libadwaita-1-0`, `libvte-2.91-gtk4-0`,
+`libglib2.0-0t64`, `libgdk-pixbuf-2.0-0`, `libc6`; `gvfs-backends` is
+recommended for remote locations. The desktop file passes
+`desktop-file-validate` and the metainfo passes `appstreamcli validate --no-net`.
+The app sets its own window icon when `dev.tandem.Tandem` is installed in the
+icon theme.
+
 ## v0.1 features
 
 - [x] **Browse** — resizable split view (`GtkPaned`, two independent
@@ -86,6 +109,8 @@ Both are written atomically (temp file + rename) and are ignored when corrupt.
   disabled while only one column is shown.
 - [x] **New Folder button** — header-bar `folder-new-symbolic` button, enabled
   when the active tab is a local folder.
+- [x] **Packaging** — desktop entry, scalable app icon, AppStream metainfo and
+  an Ubuntu `.deb` built by `scripts/build-deb.sh`.
 
 ## Keyboard shortcuts
 
@@ -142,8 +167,25 @@ The engine lives in `src/ops.rs`, is UI-independent and is exercised by
   the error explains why — there is no automatic permanent delete.
 - FIFOs/sockets/devices are skipped and counted as unsupported.
 
+`tests/ui.rs` automates the three v0.1 acceptance scenarios that need a running
+GTK main loop (it skips itself when neither `DISPLAY` nor `WAYLAND_DISPLAY` is
+set; run it with a display, e.g.
+`WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000 cargo test --test ui`):
+
+1. Navigating to a 3000-entry folder returns immediately; switching tabs while
+   it loads and redirecting the tab to another folder never leaks the late
+   directory contents into the new view.
+2. A shell command (`sleep 0.6; echo alive > marker`) keeps running in its
+   original terminal while another tab is active; the same shell PID is still
+   running after switching back.
+3. Restarting with an unavailable saved location and a dead bookmark restores
+   the other pane's files, shows the error/recovery state for the missing
+   location, leaves the other pane untouched and recovers when navigating to a
+   valid folder.
+
 Test fixtures are disposable temp directories (and `/dev/shm` for the
-cross-device tests, skipped automatically when unavailable). Tests cover:
+cross-device tests, skipped automatically when unavailable), with an isolated
+`XDG_CONFIG_HOME`. Tests cover:
 nested trees with empty folders, hidden files, unicode/newline/non-UTF-8
 names and symlinks; copy-into-self rejection; every conflict decision;
 cancellation during replace; simulated full disk (fault injection) during
@@ -164,10 +206,12 @@ defaults; location parsing; natural sorting; filename filtering.
   keyboard paths use but were not all clicked through individually on this
   desktop (a HiDPI XWayland pointer-scaling issue in the automation harness
   made synthetic clicks unreliable).
-- All UI verification was done on Ubuntu 26.04.1 under GNOME Shell 50.1 with
+- Visual UI verification was done on Ubuntu 26.04.1 under GNOME Shell 50.1 with
   the X11 backend (`GDK_BACKEND=x11`) because the automation harness can only
-  capture/act on X11 windows. Native Wayland sessions were not separately
-  verified, so compositor-specific Wayland behaviours remain untested.
+  capture/act on X11 windows. The automated UI acceptance test
+  (`tests/ui.rs`) and the packaged `.deb` binary were run on the native Wayland
+  session (no visual capture), so Wayland-specific rendering was not inspected
+  screenshot-by-screenshot.
 - Special files (FIFOs, sockets, device nodes) are skipped rather than copied.
 - Directory permissions are not preserved from the source (files keep their
   mode); copied directories receive default permissions.
@@ -199,4 +243,7 @@ defaults; location parsing; natural sorting; filename filtering.
 | `src/format.rs` | Size/date/mode formatting, breadcrumbs, display names |
 | `style.css` | Focus ring, preview card, sidebar, rows, terminal padding |
 | `tests/ops.rs` | File-operation integration tests |
-| `GNOME-File-Manager.md` | Project brief and roadmap |
+| `tests/ui.rs` | GTK main-loop acceptance tests (large dir switching, shell across tabs, unavailable location/bookmark restore) |
+| `packaging/` | Desktop entry, app icon, AppStream metainfo, Debian copyright |
+| `scripts/build-deb.sh` | Builds `dist/tandem_<version>_<arch>.deb` |
+| `GNOME-File-Manager.md` | Project brief and roadmap (local file, git-ignored) |
