@@ -1,19 +1,15 @@
 # Tandem
 
-A native, dual-pane file manager for GNOME on Ubuntu 26.04, written in Rust with
-GTK4 and Libadwaita. Left and right panes are independent (tabs, history,
-filter, sort, view mode and terminal per tab), so an asset folder on one side
-and a project folder on the other can be worked on side by side. A **Tandem**
-toggle in the header bar collapses the window to a single column when two
-panes are not needed. v0.2 adds drag and drop, a visible transfer queue, batch
-rename with a live diff, content search, a command palette, folder jumping,
-linked tabs, saved workspaces, GVFS remote folders and archives, and PDF/video
-previews. v0.3 adds a reviewed one-way folder sync, duplicate detection,
-SHA-256 checksums, undo for rename/batch rename/new folder/Trash, a flat
-recursive view, configurable keyboard shortcuts, optional Vim navigation,
-custom actions, and Git status indicators. v0.4 adds developer-project
-detection with explicit build actions, a Hermes launcher for the active project
-folder, and CPU 3D previews for GLB, OBJ and FBX assets.
+A native, keyboard-friendly dual-pane file manager for GNOME on Ubuntu 26.04,
+written in Rust with GTK4 and Libadwaita. Left and right panes are independent
+(tabs, history, filter, sort, view mode and terminal per tab), so an asset
+folder and a project folder can be worked on side by side; a **Tandem** toggle
+collapses the window to a single column when two panes are not needed. Tandem
+covers everyday file work with conflict-safe transfers and batch renaming,
+recovery tools such as undo, reviewed one-way sync, duplicate detection and
+SHA-256 checksums, and developer conveniences including project detection with
+explicit build actions, a Hermes launcher, Git badges and CPU 3D previews for
+GLB, OBJ and FBX assets.
 
 ## Stack and versions (verified on this host)
 
@@ -89,233 +85,65 @@ search), `poppler-utils` (`pdftocairo` for PDF previews),
 The app sets its own window icon when `dev.tandem.Tandem` is installed in the
 icon theme.
 
-## v0.1 features
+## Features
 
-- [x] **Browse** — resizable split view (`GtkPaned`, two independent
-  `AdwTabView`s), breadcrumbs, Ctrl+L editable location bar, back/forward/up
-  history (restores selection and scroll), accent focus ring on the active
-  pane, follows the system light/dark theme, loading / empty / no-match /
-  permission-denied states with a recovery page (Go Home, Close Tab).
-- [x] **Organize** — independent tabs per pane with pinning, shared sidebar
-  (places, bookmarks, mounted volumes with eject/unmount), list and grid
-  views, sorting by name/size/modified/type, folders-first and reverse
-  toggles, hidden-file toggle, instant type-to-filter.
-- [x] **Inspect** — preview panel (Space) for images (decoded off the UI thread,
-  capped at 32 MB / 512 px preview), text files (up to 2 MB, first 256 KB
-  shown, binary detection) and file details; stale preview results are
-  discarded by generation number; Enter opens files with the default app.
-- [x] **Use the shell** — F4 toggles a VTE terminal in the active tab, spawned
-  in the tab's current local directory. Running shells survive tab/pane
-  switching and are never sent a `cd`; a new F4 after exit starts a fresh shell
-  in the current directory. Remote folders show an explanatory message.
-- [x] **Manage files** — New Folder (button, Ctrl+Shift+N, menu), Rename (F2,
-  with replace confirmation), Copy/Move to the opposite pane (F5/F6), Trash
-  (Delete), multiple selection, progress bar with Cancel, explicit conflict
-  dialog (Replace / Skip / Keep Both / Cancel, "Apply to all"), error dialog
-  with partial-completion reporting, success toast.
-- [x] **Restore the session** — pane width, tabs, active pane, locations and
-  view modes are persisted on close and restored on start; missing or
-  unavailable folders show the recovery page instead of failing.
-- [x] **Tandem toggle** — header-bar toggle (and F8 / main menu) shows two
-  panes or a single column. In single mode the active pane fills the window;
-  the hidden pane keeps its tabs/location alive and comes back with the saved
-  split position. Mode persists in `settings.json`; cross-pane copy/move are
-  disabled while only one column is shown.
-- [x] **New Folder button** — header-bar `folder-new-symbolic` button, enabled
-  when the active tab is a local folder.
-- [x] **Packaging** — desktop entry, scalable app icon, AppStream metainfo and
-  an Ubuntu `.deb` built by `scripts/build-deb.sh`.
+- **Dual-pane browsing** — resizable split view with independent tabs per pane
+  (pinning, history with selection/scroll restore, list/grid views, sorting,
+  hidden-file toggle and instant type-to-filter). Breadcrumbs and an editable
+  location bar (`~`, relative paths, absolute paths, URIs), recovery pages for
+  missing or permission-denied folders, and a **Tandem** toggle (F8) that
+  collapses to a single column while the hidden pane keeps its tabs alive.
+- **Safe, reviewable file operations** — copy/move to the opposite pane
+  (F5/F6), rename, new folder and Trash with progress, cancel and an explicit
+  Replace / Skip / Keep Both / Cancel conflict dialog ("Apply to all"). Copies
+  are staged as temp entries and committed with atomic renames, symlinks are
+  preserved and never followed, cross-filesystem moves verify before removing
+  the source, and nothing is overwritten silently.
+- **Batch rename** — F2 on a multi-selection opens pattern (`{name}`, `{ext}`,
+  `{n}`) or find-and-replace renaming with a live old → new diff and
+  duplicate/invalid/collision checks; two-phase renames handle swaps and cycles.
+- **Undo, checksums and recovery** — Ctrl+Z restores renames, batch renames,
+  empty new folders and Trashed items; SHA-256 checksums for the selected local
+  file; a reviewed one-way additive folder sync (destination-only entries are
+  kept, folder/file clashes are flagged and skipped) with post-copy SHA-256
+  verification; duplicate detection by size then SHA-256 with a KEEP/TRASH
+  review dialog and reclaimable-space summary.
+- **Search and navigation** — ripgrep content search (Ctrl+Shift+F), Jump to
+  Folder (Ctrl+Shift+L) across recent folders, bookmarks, places, ancestors and
+  immediate subfolders, a filterable command palette (Ctrl+Shift+P), a flat
+  recursive view with path filtering, and linked tabs that mirror relative
+  paths between panes.
+- **Previews** — Space toggles a preview panel for images, text and file
+  details, PDF page 1 (`pdftocairo`), the first video frame (GStreamer), and
+  CPU-rendered isometric thumbnails for GLB, OBJ and FBX models with vertex and
+  triangle counts. Work runs on worker threads with generation guards, and
+  missing helpers fall back to the info page with an explanation.
+- **Embedded terminal and developer tools** — a VTE terminal per tab started in
+  the tab's folder (F4); detection of Unreal Engine, Rust, Node.js, Python and
+  Blender projects with explicit build actions shown in a toolbar popover,
+  Tools ▸ Project Actions… or the palette and run visibly in the terminal;
+  **Launch Hermes Here** to start `hermes` in the active project folder;
+  user-defined custom actions with `%f`/`%F`/`%d` tokens; optional Vim
+  navigation (`j/k/h/l`, `gg`/`G`, `/`, `:`, `u`); rebindable shortcuts saved
+  in `shortcuts.json`.
+- **Git integration** — status badges on immediate children inside a repository
+  (M/A/D/R/U/!, plus • for folders containing changes) and
+  `git:<branch> (N changed)` in the status bar, refreshed on navigation and
+  reload.
+- **Remotes, archives and workspaces** — GVFS mounts for SFTP, SMB, WebDAV,
+  FTP, AFP and NFS with the GTK mount dialog, sidebar Devices list and
+  Retry/Ctrl+R reconnect; read-only archive browsing (zip/tar/7z/rar/iso …);
+  saved workspaces (`workspaces.json`) restoring both panes' tabs and split;
+  full session restore on exit.
+- **GNOME-native integration** — libadwaita header bar, sidebar Places with
+  XDG special-folder fallbacks and a collapsible Devices section, dark/light
+  theme support, desktop entry, scalable icon, AppStream metainfo and an
+  Ubuntu `.deb` built by `scripts/build-deb.sh`.
 
-## v0.2 features
-
-- [x] **Drag and drop** — drag the selected rows as a file list to another app
-  or pane; dropping local files onto a pane copies them into that folder
-  through the transfer queue (no drag image/cursor overlay; dropping is
-  copy-only, use F6 for moving).
-- [x] **Transfer queue** — the transfer bar shows "N queued" with a popover
-  listing pending operations and a Remove button for each; the current
-  operation's progress/cancel/conflict handling is unchanged.
-- [x] **Batch rename** — F2 on multiple selected files (or the menu/command
-  palette) opens a wide dialog with two modes: name pattern (`{name}`, `{ext}`,
-  `{n}`; extension kept automatically unless `{ext}` is used) and Find &
-  Replace on the stem. A live old → new list marks unchanged/duplicate/
-  invalid/existing-name conflicts and disables Rename until clean. Applying
-  uses a two-phase rename so swaps and cycles work, with validation before
-  anything touches disk.
-- [x] **Jump to Folder** — Ctrl+Shift+L opens a searchable quick switcher with
-  recent folders, bookmarks, places, ancestors of the current folder and its
-  immediate subfolders.
-- [x] **Content search** — Ctrl+Shift+F opens a ripgrep page for the current
-  folder: debounced search-as-you-type, `file:line + snippet` results,
-  hidden-file toggle respected, max 300 matches (truncation noted), errors
-  (bad regex, missing `rg`) shown inline; click a result to open the file,
-  Esc returns to the folder.
-- [x] **Command palette** — Ctrl+Shift+P with a filterable list of ~35
-  commands (navigation, view/sort, files, workspaces, bookmarks, remote,
-  shortcuts, about, quit) plus entries for saved workspaces.
-- [x] **Linked tabs** — link the active tabs of both panes (menu/command
-  palette); both tab pages show a link indicator and navigating inside one
-  root mirrors the relative path into the partner tab. Navigating outside the
-  linked root unlinks and reports it; closing a linked tab unlinks.
-- [x] **Saved workspaces** — Save/Open Workspace (menu, palette, chooser
-  dialog); a workspace stores both panes' tabs, active tab/pane and split,
-  persists in `workspaces.json`, and restores by replacing the panes' tabs
-  (forcing Tandem mode) and the split.
-- [x] **Remote folders (GVFS)** — typing or connecting to `sftp://`, `smb://`,
-  `dav://`, `davs://`, `ftp://`, `afp://` or `nfs://` mounts through GIO with
-  the GTK mount dialog when credentials are needed, then lists the folder.
-  Remote mounts appear under Devices in the sidebar. Failed mounts show the
-  recovery page; **Retry** / Ctrl+R remounts or re-enumerates and recovers
-  after a dropped connection.
-- [x] **Archive browsing** — activating a zip/tar/7z/rar/iso/etc. file mounts it
-  through the GVFS archive backend and browses it like a folder (breadcrumbs
-  show `archive.zip › inner › …`, inner folders work, read-only).
-- [x] **PDF and video previews** — Space on a PDF renders page 1 with
-  `pdftocairo` (caption "PDF — page 1"); video files render the first frame
-  with GStreamer plus a caption from `gst-discoverer-1.0`
-  ("Video · 480×270 · 0:02"). Both run on worker threads with a 12 s timeout
-  and fall back to the info page with an explanation when helpers are missing.
-- [x] **Sidebar** — special folders fall back to the conventional `~/Documents`,
-  `~/Downloads`, `~/Pictures`, `~/Music`, `~/Videos`, `~/Desktop`,
-  `~/Templates`, `~/Public` when `user-dirs.dirs` is unavailable, and the
-  Devices section has a collapsible disclosure header.
-
-## v0.3 features
-
-- [x] **Reviewed one-way folder sync** — Tools ▸ One-Way Sync to Other Pane…
-  plans an additive sync from the active local folder to the other pane's local
-  folder: files/directories are listed with NEW / UPDATE / SAME / CONFLICT tags,
-  the destination-only entries are never deleted, symlinks are preserved as
-  symlinks, folder-vs-file clashes are reported as CONFLICT and skipped. The
-  sync button is disabled when there are no changes; applying happens in a
-  worker thread using the copy engine (`Replace` policy for reviewed updates)
-  and each copied regular file is re-hashed and verified against the source
-  SHA-256, with a report/toast at the end.
-- [x] **Duplicate detection** — Tools ▸ Find Duplicate Files… scans the active
-  folder tree by size then SHA-256 (worker thread), opens a wide review dialog
-  listing each group with KEEP / TRASH tags, total reclaimable bytes and a
-  destructive **Move N to Trash** button that keeps the first copy of every
-  group, trashes the rest and pushes one undo entry. Empty files and symlinks
-  are ignored; the scan is local-only.
-- [x] **SHA-256 verification** — Tools ▸ Show SHA-256 Checksum… hashes the
-  single selected local file on a worker thread and shows the lowercase hex
-  digest in a read-only monospace entry (selectable/copyable) with the file
-  size; also used internally for sync verification and duplicate groups.
-- [x] **Undo for supported operations** — Ctrl+Z / Tools ▸ Undo Last Action
-  (and `u` in Vim navigation) pops an in-memory undo stack (max 30): single
-  rename, batch rename (swaps/cycles undone through the same two-phase rename
-  engine), new folder (only if the folder is still empty), and Trash restore
-  (moves items back from the freedesktop Trash using the `Path=` and
-  `DeletionDate=` entries in `trashinfo`, latest entry first). Failures leave
-  the undo entry on the stack and show an error dialog; copy/move/sync are not
-  undoable.
-- [x] **Flat recursive view** — Tools ▸ Flat Recursive View lists every file
-  below the current local folder in one list with relative paths, sizes and an
-  in-memory filter box (matches the relative path, debounced). Scanning runs on
-  a worker thread with hidden-file toggle support, a 20,000-entry scan cap and
-  a 1,000-row render cap (both noted in the status line); symlinks are listed
-  but never followed; Escape or the menu action exits back to the folder view.
-- [x] **Configurable keyboard shortcuts** — Tools ▸ Customize Shortcuts… edits
-  the bindable actions in a scrollable dialog with Default buttons, live
-  validation (modifier/key syntax, duplicates rejected, defaults cannot be
-  cleared) and saves overrides to `shortcuts.json`. Defaults match the v0.1/v0.2
-  bindings; all configurable keys go through the saved config (including
-  `Ctrl+L`, `Ctrl+F`, `Ctrl+T`, `Ctrl+W`, `Ctrl+H`, `Ctrl+D`, `Ctrl+Shift+N`,
-  `Ctrl+R`, `Ctrl+Q`, `Ctrl+Shift+F/L/P`, `Ctrl+Z`).
-- [x] **Vim navigation (optional)** — toggle **Vim Navigation** in Tools/menu or
-  the command palette (persisted in `settings.json` as `vim_keys`): in the file
-  view `j`/`k` move selection, `h` goes to the parent folder, `l` opens the
-  selection, `gg` selects the first row, `G` the last, `/` focuses the filter,
-  `:` opens the command palette and `u` undoes. When on, printable keys no
-  longer start the quick filter except via `/`; normal typing is restored when
-  off.
-- [x] **Custom actions** — Tools ▸ Custom Actions… opens an editor for
-  user-defined commands (name, command, arguments, optional comma-separated
-  extensions, folders-only flag) stored in `actions.json`. Arguments support
-  `%f` (first selected path), `%F` (all selected paths as separate arguments,
-  or all paths when arguments are empty) and `%d` (current folder). Actions
-  appear in the command palette, in Tools ▸ Run Custom Action… when they match
-  the selection, and spawn detached with the current folder as working
-  directory.
-- [x] **Git status indicators** — for local folders inside a Git repository a
-  worker runs `git status --porcelain=v1 -z --untracked-files=all`; immediate
-  children get a colored badge (M modified/renamed, A added, D deleted,
-  U untracked, ! conflict, • folder containing changes) and the status bar
-  appends `git:<branch> (N changed)`. Refreshes on navigation and reload; no
-  background repository polling.
-- [x] **Separate-project evaluations** — `docs/future-projects.md` evaluates S3,
-  remote-to-remote transfers, Office previews and performance on millions of
-  entries with recommended scope, effort and risks.
-
-## v0.4 features
-
-- [x] **Developer project detection** — the active local folder is checked
-  (and its ancestors up to `$HOME`, max 12 levels) for markers, in this order:
-  **Unreal Engine** (`*.uproject`), **Rust** (`Cargo.toml`), **Node.js**
-  (`package.json`), **Python** (`pyproject.toml`, `setup.py`, `setup.cfg`,
-  `requirements.txt`, `Pipfile`, `pytest.ini`, `tox.ini`) and **Blender**
-  (`*.blend` files in the folder). The pane toolbar shows a project button when
-  the project has actions; its popover lists the project kind/name/root, notes
-  and each action with the exact command line before you click it.
-- [x] **Explicit build actions** — actions are never run automatically:
-  - Rust: `cargo build`, `cargo test`, `cargo clippy --all-targets`.
-  - Node.js: package-manager detection (`pnpm-lock.yaml`, `yarn.lock`,
-    `bun.lock`/`bun.lockb`, otherwise npm) → `<pm> install` plus
-    `<pm> run <script>` for common scripts (build, test, start, dev, lint,
-    check) followed by any other `package.json` scripts (up to 24).
-  - Python: `python3 -m pip install -r requirements.txt`, editable
-    `python3 -m pip install -e .`, `pipenv install`, and pytest
-    (`python3 -m pytest -q`) when tests/config are present.
-  - Unreal Engine: `UnrealEditor <project>.uproject`; when `UE_ROOT` (or a
-    conventional engine location) has
-    `Engine/Build/BatchFiles/Linux/Build.sh`, a build action for
-    `<Name>Editor Linux Development -project=<uproject>` is added; otherwise a
-    note explains how to enable it.
-  - Blender: open the most recently modified `.blend` in `blender`, plus open
-    Blender without a file.
-  Choose an action from the toolbar project popover, **Tools ▸ Project
-  Actions…** (searchable chooser) or the command palette; the command line is
-  sent to the active tab's embedded terminal (opening it if needed) with
-  `cd -- <project root> && <command>`, so output stays visible and Ctrl+C works.
-- [x] **Launch Hermes Here** — Tools ▸ Launch Hermes Here / command palette
-  opens the embedded terminal and starts `hermes` in the detected project root
-  (or the current folder when no project marker is found). Override the
-  executable with `TANDEM_HERMES=/path/to/hermes` if needed.
-- [x] **3D asset previews (GLB, OBJ, FBX)** — Space on a `.glb`, `.obj` or
-  `.fbx` renders a 512×384 flat-shaded, z-buffered isometric thumbnail on a
-  worker thread (CPU software rasterizer, no GPU/OpenGL) with a caption such as
-  `3D · OBJ · 8 vertices · 12 triangles`:
-  - **GLB** (glTF 2.0 binary): indexed and non-indexed triangle primitives,
-    `POSITION` float VEC3 accessors with byte strides, node `matrix` or
-    TRS (translation / quaternion rotation / scale) transforms, scene roots;
-    external buffers and Draco-compressed primitives show a clear error/skip.
-  - **OBJ**: `v` vertices, polygon `f` faces triangulated as fans, positive and
-    negative indices, `v/vt/vn` tokens, comments; faces referencing missing
-    vertices are rejected.
-  - **FBX**: binary FBX 32-bit and 64-bit (7500+) node records, nested
-    `Objects`/`Geometry` discovery, `Vertices` double/float arrays and
-    `PolygonVertexIndex` arrays (including zlib-compressed arrays via
-    `flate2`), polygon triangulation; ASCII FBX `Vertices` /
-    `PolygonVertexIndex` blocks are parsed as a fallback.
-  Previews are capped at 128 MiB files, 400,000 vertices and 800,000
-  triangles; larger or unsupported models fall back to the info page with an
-  explanation. `docs/future-projects.md` records the GPU decision.
-- [x] **3D thumbnail benchmark** — `examples/bench_model3d.rs`
-  (`cargo run --release --example bench_model3d`) measures the CPU path.
-  Measured on this host (Intel Core i9-14900KF, single thread, 512×384 RGBA):
-
-  | Triangles | Render (ms) | Triangles/s |
-  | ---: | ---: | ---: |
-  | 2,048 | 2.0 | 1.0 M |
-  | 8,192 | 2.3 | 3.5 M |
-  | 20,000 | 2.2 | 9.0 M |
-  | 45,000 | 3.4 | 13.4 M |
-  | 96,800 | 5.3 | 18.3 M |
-  | 199,712 | 9.7 | 20.7 M |
-
-  OBJ parsing measured 0.4 ms / 5,000 triangles, 1.6 ms / 20,000 and 4.1 ms /
-  45,000 (1.4 MiB source). CPU thumbnails are fast enough for previews at these
-  sizes, so GPU acceleration is not added in v0.4.
+The 3D thumbnail path is CPU-only: a single-threaded 512×384 render of 199,712
+triangles takes about 9.7 ms on the development i9-14900KF (see
+`examples/bench_model3d.rs` and `docs/future-projects.md` for measurements and
+the GPU decision).
 
 ## Keyboard shortcuts
 
@@ -411,7 +239,7 @@ it with a display, e.g.
 7. PDF and video previews reach the image page with the expected captions
    (`PDF — page 1`, `Video · …`), generated on the fly with `pdftocairo` and
    `ffmpeg`+GStreamer when available.
-8. v0.3: Git badges in a real temporary repository (M/U/• and subfolder scope,
+8. Git badges in a real temporary repository (M/U/• and subfolder scope,
    branch in the status line), flat recursive view with hidden filtering,
    multi-level entries and debounced filtering, Vim selection movement
    (`select_first`/`move_selection`/`select_last`), undo of rename and new
@@ -419,7 +247,7 @@ it with a display, e.g.
    spawn path with `%f` expansion, and loading a customized `shortcuts.json`
    (`Ctrl+Alt+H` rebound for Toggle Hidden; the default `Ctrl+H` no longer
    matches).
-9. v0.4: Node.js project detection from `package.json` (npm actions incl.
+9. Node.js project detection from `package.json` (npm actions incl.
    scripts), executing the detected `npm run test` action in the real embedded
    terminal and checking its output file, ancestor-root resolution from a
    subfolder, CPU OBJ preview (`3D · OBJ · 4 vertices · 2 triangles`), explicit
@@ -432,25 +260,21 @@ GVFS in a real window, turns the server off to check the error state, turns it
 back on and verifies Retry/reload recovery plus subfolder navigation (skipped
 without a display or `gvfsd-dav`).
 
-Library tests cover the v0.2 planners (archive URI encoding/parsing, batch
-rename naming/collision rules, linked-tab path mapping, ripgrep argument
+Library tests cover the planners and engines: archive URI encoding/parsing,
+batch rename naming/collision rules, linked-tab path mapping, ripgrep argument
 building + vimgrep parsing + a real `rg` run, workspace persistence, PDF/video
-caption parsing, sidebar fallback/queue logic) and the v0.3 modules: SHA-256
-FIPS vectors and streaming file hash, sync planning/apply/idempotency/type
-conflicts/updated symlinks, duplicate grouping/reclaimable bytes, flat scan
-sorting/hidden/symlink/cancel/limit/filter, shortcut parsing/matching/
-validation/persistence and Vim key mapping, custom action store/matching/
-argument expansion/validation, Git porcelain parsing (rename pairs, scoped
-subfolder, conflicts) plus a real temporary Git repository, undo rename/batch
-swap/new-folder guards, and `trashinfo` restore (latest entry, missing payload,
-existing target). v0.4 adds project detection tests for Rust (package name,
-ancestor lookup), Node (scripts ordering, npm/pnpm/yarn lock detection, no
-scripts note), Python (pip/pytest/Pipenv actions, empty-marker notes), Blender
-(newest `.blend` selection), Unreal Engine (with and without a fake engine
-`Build.sh`), shell quoting, and 3D tests for OBJ faces/negative indices,
-synthetic GLB (indexed, non-indexed, node translation and quaternion rotation),
-binary FBX 7400 and 7500+ fixtures (nested `Objects`/`Geometry`, zlib-compressed
-arrays), ASCII FBX, the z-buffered rasterizer and the preview caption.
+caption parsing, sidebar fallback/queue logic, SHA-256 FIPS vectors and
+streaming file hash, sync planning/apply/idempotency/type conflicts/updated
+symlinks, duplicate grouping/reclaimable bytes, flat scan sorting/hidden/
+symlink/cancel/limit/filter, shortcut parsing/matching/validation/persistence
+and Vim key mapping, custom action store/matching/argument expansion/
+validation, Git porcelain parsing plus a real temporary Git repository, undo
+rename/batch swap/new-folder guards, `trashinfo` restore, project detection for
+Rust, Node.js, Python, Blender and Unreal Engine (including a synthetic engine
+`Build.sh`), shell quoting, and 3D tests for OBJ, GLB (indexed, non-indexed,
+node translation and quaternion rotation), binary FBX 7400/7500+ and ASCII FBX
+(including zlib-compressed arrays), the z-buffered rasterizer and preview
+captions.
 
 Test fixtures are disposable temp directories (and `/dev/shm` for the
 cross-device tests, skipped automatically when unavailable), with an isolated
@@ -503,7 +327,7 @@ defaults; location parsing; natural sorting; filename filtering.
   (`tests/ui.rs`) and the packaged `.deb` binary were run on the native Wayland
   session (no visual capture), so Wayland-specific rendering was not inspected
   screenshot-by-screenshot.
-- v0.3 sync is additive only: destination-only entries are never removed and
+- One-way sync is additive only: destination-only entries are never removed and
   it does not implement mirror mode or deletions. Planning hashes every source
   file and every same-name destination file on the calling thread before the
   dialog opens (large trees make the dialog appear late); applying copies in a
@@ -554,7 +378,7 @@ defaults; location parsing; natural sorting; filename filtering.
   verified through their unit-tested planners and real UI hooks (Git, flat view,
   undo, custom spawn, shortcut loading); the modal dialogs' buttons were not
   clicked through by the automation harness on this desktop.
-- v0.4 project detection is marker-based and reports at most one project per
+- Project detection is marker-based and reports at most one project per
   folder, with precedence Unreal Engine → Rust → Node.js → Python → Blender.
   It does not inspect Cargo workspaces, npm/pnpm workspaces, Python
   environments, multiple `.uproject` files or nested monorepos beyond the
@@ -593,7 +417,7 @@ defaults; location parsing; natural sorting; filename filtering.
 - The 3D benchmark uses synthetic wavy grids on one host (i9-14900KF), so
   absolute milliseconds vary by CPU; it justifies keeping previews CPU-only,
   not a claim about interactive 3D rendering or GPU acceleration.
-- A GtkDirectoryList race was observed in the v0.4 UI test: creating a file in
+- A GtkDirectoryList race was observed in testing: creating a file in
   the displayed folder and navigating away immediately can leave the old
   folder's new entry mixed into the new listing until reload. The app test
   waits for the directory monitor to deliver the change before navigating;
@@ -645,7 +469,7 @@ defaults; location parsing; natural sorting; filename filtering.
 | `src/format.rs` | Size/date/mode formatting, breadcrumbs, display names |
 | `style.css` | Focus ring, preview card, sidebar, rows, terminal padding |
 | `tests/ops.rs` | File-operation integration tests |
-| `tests/ui.rs` | GTK main-loop acceptance tests (9 scenarios: large dir switching, shell across tabs, unavailable location/bookmark restore, linked tabs, workspaces, archive browsing, PDF/video previews; v0.3 Git/flat/undo/Vim/custom-action/shortcut checks; v0.4 project actions/terminal/OBJ preview/Hermes launcher) |
+| `tests/ui.rs` | GTK main-loop acceptance tests (9 scenarios: large dir switching, shell across tabs, unavailable location/bookmark restore, linked tabs, workspaces, archive browsing, PDF/video previews; Git/flat/undo/Vim/custom-action/shortcut checks; project actions/terminal/OBJ preview/Hermes launcher) |
 | `tests/remote.rs` | WebDAV through GVFS: browse, disconnect error, reconnect recovery, subfolder navigation |
 | `packaging/` | Desktop entry, app icon, AppStream metainfo, Debian copyright |
 | `scripts/build-deb.sh` | Builds `dist/tandem_<version>_<arch>.deb` |
