@@ -20,6 +20,7 @@ pub struct Sidebar {
     hidden_place_ids: RefCell<Vec<String>>,
     vm: gio::VolumeMonitor,
     devices_expanded: Cell<bool>,
+    hidden_places_expanded: Cell<bool>,
 }
 
 fn header_row(title: &str) -> gtk::ListBoxRow {
@@ -73,6 +74,7 @@ impl Sidebar {
             hidden_place_ids: RefCell::new(Vec::new()),
             vm: gio::VolumeMonitor::get(),
             devices_expanded: Cell::new(true),
+            hidden_places_expanded: Cell::new(true),
         });
         {
             let weak = Rc::downgrade(&sidebar);
@@ -290,9 +292,6 @@ impl Sidebar {
         child.append(&show_btn);
         self.attach_place_menu(&row, place_id, label, true);
         self.list.append(&row);
-        self.hidden_place_ids
-            .borrow_mut()
-            .push(place_id.to_string());
         if let Some(uri) = uri {
             self.rows.borrow_mut().push((uri.to_string(), row));
         }
@@ -304,6 +303,17 @@ impl Sidebar {
 
     pub fn hidden_place_ids(&self) -> Vec<String> {
         self.hidden_place_ids.borrow().clone()
+    }
+
+    pub fn hidden_places_expanded(&self) -> bool {
+        self.hidden_places_expanded.get()
+    }
+
+    pub fn set_hidden_places_expanded(self: &Rc<Self>, expanded: bool) {
+        if self.hidden_places_expanded.get() != expanded {
+            self.hidden_places_expanded.set(expanded);
+            self.rebuild();
+        }
     }
 
     fn add_header(&self, title: &str) {
@@ -436,7 +446,7 @@ impl Sidebar {
             Some("trash:///".to_string()),
         ));
         for (id, label, icon, uri) in &places {
-            if hidden_ids.iter().any(|hidden| hidden == id) {
+            if hidden_ids.iter().any(|hidden| hidden.as_str() == *id) {
                 continue;
             }
             if let Some(uri) = uri {
@@ -512,12 +522,24 @@ impl Sidebar {
 
         let hidden_places: Vec<&(&str, &str, &str, Option<String>)> = places
             .iter()
-            .filter(|(id, _, _, _)| hidden_ids.iter().any(|hidden| hidden == id))
+            .filter(|place| hidden_ids.iter().any(|hidden| hidden.as_str() == place.0))
             .collect();
         if !hidden_places.is_empty() {
-            self.add_header("Hidden Places");
-            for (id, label, icon, uri) in hidden_places {
-                self.add_hidden_place_row(id, label, icon, uri.as_deref());
+            self.hidden_place_ids
+                .borrow_mut()
+                .extend(hidden_places.iter().map(|(id, _, _, _)| id.to_string()));
+            let expanded = self.hidden_places_expanded.get();
+            let weak = Rc::downgrade(self);
+            let toggle: Rc<dyn Fn()> = Rc::new(move || {
+                if let Some(sidebar) = weak.upgrade() {
+                    sidebar.set_hidden_places_expanded(!sidebar.hidden_places_expanded());
+                }
+            });
+            self.add_collapsible_header("Hidden Places", expanded, toggle);
+            if expanded {
+                for (id, label, icon, uri) in hidden_places {
+                    self.add_hidden_place_row(id, label, icon, uri.as_deref());
+                }
             }
         }
         self.update_active();

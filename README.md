@@ -98,7 +98,7 @@ icon theme.
   hidden-file toggle and instant type-to-filter). The sidebar can be dragged
   wider or narrower (F9 hides/shows it) and remembers its width; right-clicking
   a place hides it from Places (e.g. Templates), with hidden places listed in a
-  dimmed **Hidden Places** section where they can be shown again. Breadcrumbs
+  collapsible, dimmed **Hidden Places** section where they can be shown again. Breadcrumbs
   and an editable location bar (`~`, relative paths, absolute paths, URIs),
   recovery pages for missing or permission-denied folders, and a **Tandem**
   toggle (F8) that collapses to a single column while the hidden pane keeps its

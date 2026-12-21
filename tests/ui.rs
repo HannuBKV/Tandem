@@ -1022,6 +1022,21 @@ fn v01_acceptance_scenarios_with_ui() {
         "hidden place missing from the Hidden Places section: {:?}",
         sidebar.hidden_place_ids()
     );
+    // Hidden Places is collapsible like Devices and still tracks hidden ids
+    // while collapsed.
+    assert!(sidebar.hidden_places_expanded());
+    sidebar.set_hidden_places_expanded(false);
+    assert!(!sidebar.hidden_places_expanded());
+    assert!(
+        sidebar
+            .hidden_place_ids()
+            .iter()
+            .any(|id| id == "templates"),
+        "collapsed Hidden Places lost its ids: {:?}",
+        sidebar.hidden_place_ids()
+    );
+    sidebar.set_hidden_places_expanded(true);
+    assert!(sidebar.hidden_places_expanded());
     assert!(
         session::load_settings_from(&tandem_dir)
             .hidden_places
