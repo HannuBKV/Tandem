@@ -2,13 +2,14 @@
 //! breadcrumbs data and all navigation behaviour of one tab.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
 use gio::prelude::*;
+use gtk::gdk;
 use gtk::glib;
 use gtk4 as gtk;
 use libadwaita::prelude::*;
@@ -23,10 +24,206 @@ use crate::preview::PreviewPanel;
 use crate::search::SearchMatch;
 use crate::search_ui::ContentSearch;
 use crate::session::{TabSession, ViewMode};
+use crate::thumbs::{self, DecodedThumb};
 use crate::window::WindowState;
 
 const ATTRS: &str =
     "standard::*,standard::file,time::modified,time::modified-usec,unix::mode,access::can-read";
+
+const GRID_THUMB_SIZE: i32 = 72;
+const MAX_CONCURRENT_THUMBS: usize = 3;
+const MAX_CACHED_THUMBS: usize = 2048;
+
+type ThumbKey = (u64, u64);
+type ThumbMsg = (PathBuf, ThumbKey, Result<DecodedThumb, String>);
+
+enum ThumbState {
+    Pending,
+    Ready(gdk::MemoryTexture),
+    Failed,
+}
+
+struct ThumbEntry {
+    key: ThumbKey,
+    state: ThumbState,
+}
+
+struct ThumbJob {
+    path: PathBuf,
+    key: ThumbKey,
+    size: i32,
+}
+
+struct ThumbInner {
+    cache: HashMap<PathBuf, ThumbEntry>,
+    queue: VecDeque<ThumbJob>,
+    active: usize,
+    /// Bound grid cells per image path so finished thumbnails can update the
+    /// visible widget directly (no model rebind needed).
+    targets: HashMap<PathBuf, Vec<(ThumbKey, glib::WeakRef<gtk::Image>)>>,
+    /// Current (path, key) each Image widget is bound to; guards recycled cells.
+    bindings: HashMap<usize, (PathBuf, ThumbKey)>,
+}
+
+/// Shared grid-thumbnail cache + queued decoder workers. All methods are called
+/// on the GTK main thread; decoding itself happens on worker threads and sends
+/// results back through the Browser's receiver.
+#[derive(Clone)]
+struct ThumbService {
+    inner: Rc<RefCell<ThumbInner>>,
+    tx: Sender<ThumbMsg>,
+}
+
+impl ThumbService {
+    fn new(tx: Sender<ThumbMsg>) -> Self {
+        ThumbService {
+            inner: Rc::new(RefCell::new(ThumbInner {
+                cache: HashMap::new(),
+                queue: VecDeque::new(),
+                active: 0,
+                targets: HashMap::new(),
+                bindings: HashMap::new(),
+            })),
+            tx,
+        }
+    }
+
+    fn clear(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.cache.clear();
+        inner.queue.clear();
+        inner.targets.clear();
+        inner.bindings.clear();
+    }
+
+    fn clear_binding(&self, image: &gtk::Image) {
+        self.inner
+            .borrow_mut()
+            .bindings
+            .remove(&(image.as_ptr() as usize));
+    }
+
+    fn register_image(&self, image: &gtk::Image, path: &Path, key: ThumbKey) {
+        let mut inner = self.inner.borrow_mut();
+        inner
+            .bindings
+            .insert(image.as_ptr() as usize, (path.to_path_buf(), key));
+        let targets = inner.targets.entry(path.to_path_buf()).or_default();
+        targets.retain(|(_, weak)| weak.upgrade().is_some());
+        let weak = glib::WeakRef::new();
+        weak.set(Some(image));
+        targets.push((key, weak));
+    }
+
+    /// Apply a newly decoded texture to every currently bound cell showing
+    /// `path` at `key`. Returns whether any widget was updated.
+    fn apply_ready(&self, path: &Path, key: ThumbKey, texture: &gdk::MemoryTexture) -> bool {
+        let mut candidates: Vec<gtk::Image> = Vec::new();
+        {
+            let inner = self.inner.borrow();
+            if let Some(targets) = inner.targets.get(path) {
+                for (target_key, weak) in targets {
+                    if *target_key != key {
+                        continue;
+                    }
+                    if let Some(image) = weak.upgrade() {
+                        let ptr = image.as_ptr() as usize;
+                        if matches!(
+                            inner.bindings.get(&ptr),
+                            Some((bound_path, bound_key))
+                                if bound_path == path && *bound_key == key
+                        ) {
+                            candidates.push(image);
+                        }
+                    }
+                }
+            }
+        }
+        for image in &candidates {
+            image.set_paintable(Some(texture));
+        }
+        !candidates.is_empty()
+    }
+
+    fn ready_texture(&self, path: &Path, key: ThumbKey) -> Option<gdk::MemoryTexture> {
+        let inner = self.inner.borrow();
+        match inner.cache.get(path) {
+            Some(ThumbEntry {
+                key: cached,
+                state: ThumbState::Ready(texture),
+            }) if *cached == key => Some(texture.clone()),
+            _ => None,
+        }
+    }
+
+    fn ensure(&self, path: &Path, key: ThumbKey, size: i32) {
+        let mut spawn_job: Option<ThumbJob> = None;
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(entry) = inner.cache.get(path)
+                && entry.key == key
+            {
+                return;
+            }
+            if inner.cache.len() >= MAX_CACHED_THUMBS {
+                inner.cache.clear();
+                inner.queue.clear();
+            }
+            inner.cache.insert(
+                path.to_path_buf(),
+                ThumbEntry {
+                    key,
+                    state: ThumbState::Pending,
+                },
+            );
+            let job = ThumbJob {
+                path: path.to_path_buf(),
+                key,
+                size,
+            };
+            if inner.active < MAX_CONCURRENT_THUMBS {
+                inner.active += 1;
+                spawn_job = Some(job);
+            } else {
+                inner.queue.push_back(job);
+            }
+        }
+        if let Some(job) = spawn_job {
+            spawn_thumb_job(job, self.tx.clone());
+        }
+    }
+
+    fn finish_job(&self) {
+        let next_job = {
+            let mut inner = self.inner.borrow_mut();
+            inner.active = inner.active.saturating_sub(1);
+            if inner.active < MAX_CONCURRENT_THUMBS {
+                let job = inner.queue.pop_front();
+                if job.is_some() {
+                    inner.active += 1;
+                }
+                job
+            } else {
+                None
+            }
+        };
+        if let Some(job) = next_job {
+            spawn_thumb_job(job, self.tx.clone());
+        }
+    }
+}
+
+fn spawn_thumb_job(job: ThumbJob, tx: Sender<ThumbMsg>) {
+    std::thread::spawn(move || {
+        let result = thumbs::decode_thumbnail(&job.path, job.size);
+        let _ = tx.send((job.path, job.key, result));
+    });
+}
+
+fn file_from_info(info: &gio::FileInfo) -> Option<gio::File> {
+    info.attribute_object("standard::file")
+        .and_then(|obj| obj.downcast::<gio::File>().ok())
+}
 
 #[derive(Debug, Clone)]
 struct HistoryEntry {
@@ -96,6 +293,8 @@ pub struct Browser {
     git_generation: Cell<u64>,
     git_pending: RefCell<Option<Receiver<GitStatusMsg>>>,
     git_polling: Cell<bool>,
+    thumbs: ThumbService,
+    thumb_rx: RefCell<Receiver<ThumbMsg>>,
 }
 
 fn make_filter_func(state: Rc<RefCell<FilterState>>) -> impl Fn(&glib::Object) -> bool + 'static {
@@ -145,6 +344,7 @@ fn make_sort_func(
 }
 
 fn set_icon_from_info(image: &gtk::Image, info: &gio::FileInfo, pixel_size: i32) {
+    image.set_paintable(None::<&gdk::Texture>);
     if let Some(icon) = info.icon() {
         image.set_from_gicon(&icon);
     } else {
@@ -322,6 +522,7 @@ fn build_list_factory(
 fn build_grid_factory(
     selection: gtk::MultiSelection,
     git_marks: Rc<RefCell<HashMap<String, GitMark>>>,
+    thumbs: ThumbService,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let positions: Rc<RefCell<HashMap<usize, Rc<Cell<u32>>>>> =
@@ -360,6 +561,7 @@ fn build_grid_factory(
     });
     let positions_bind = positions.clone();
     let git_marks_bind = git_marks.clone();
+    let thumbs_bind = thumbs.clone();
     factory.connect_bind(move |_factory, obj| {
         let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -388,9 +590,42 @@ fn build_grid_factory(
             .next_sibling()
             .and_then(|w| w.downcast::<gtk::Label>().ok())
             .expect("grid badge");
-        set_icon_from_info(&icon, &info, 64);
         name.set_text(&info.display_name());
         let name_key = info.name().to_string_lossy().into_owned();
+        let content_type = info
+            .content_type()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let thumb_target = if info.file_type() != gio::FileType::Directory
+            && thumbs::is_thumbnail_candidate(&name_key, &content_type)
+            && format::file_size(&info) <= thumbs::MAX_THUMB_FILE_BYTES
+        {
+            file_from_info(&info)
+                .and_then(|file| file.path())
+                .map(|path| {
+                    let key = (
+                        info.attribute_uint64("time::modified"),
+                        format::file_size(&info),
+                    );
+                    (path, key)
+                })
+        } else {
+            None
+        };
+        if let Some((path, key)) = &thumb_target
+            && let Some(texture) = thumbs_bind.ready_texture(path, *key)
+        {
+            thumbs_bind.register_image(&icon, path, *key);
+            icon.set_paintable(Some(&texture));
+        } else {
+            set_icon_from_info(&icon, &info, GRID_THUMB_SIZE);
+            if let Some((path, key)) = &thumb_target {
+                thumbs_bind.register_image(&icon, path, *key);
+                thumbs_bind.ensure(path, *key, GRID_THUMB_SIZE);
+            } else {
+                thumbs_bind.clear_binding(&icon);
+            }
+        }
         let mark = git_marks_bind.borrow().get(&name_key).copied();
         apply_git_badge(&badge, mark);
     });
@@ -461,8 +696,10 @@ impl Browser {
 
         let git_marks: Rc<RefCell<HashMap<String, GitMark>>> =
             Rc::new(RefCell::new(HashMap::new()));
+        let (thumb_tx, thumb_rx) = mpsc::channel::<ThumbMsg>();
+        let thumbs = ThumbService::new(thumb_tx);
         let list_factory = build_list_factory(list_sel.clone(), git_marks.clone());
-        let grid_factory = build_grid_factory(grid_sel.clone(), git_marks.clone());
+        let grid_factory = build_grid_factory(grid_sel.clone(), git_marks.clone(), thumbs.clone());
         let list_view = gtk::ListView::new(Some(list_sel.clone()), Some(list_factory));
         list_view.set_show_separators(false);
         list_view.add_css_class("file-view");
@@ -581,10 +818,13 @@ impl Browser {
             git_generation: Cell::new(0),
             git_pending: RefCell::new(None),
             git_polling: Cell::new(false),
+            thumbs,
+            thumb_rx: RefCell::new(thumb_rx),
         });
         browser.setup_error_buttons();
         browser.connect_signals();
         browser.setup_dnd();
+        browser.start_thumb_polling();
         {
             let weak_exit = Rc::downgrade(&browser);
             let weak_open = Rc::downgrade(&browser);
@@ -1028,6 +1268,7 @@ impl Browser {
         if self.dir_list.is_loading() {
             self.state.borrow_mut().pending_saw_loading = true;
         }
+        self.thumbs.clear();
         self.preview.show_items(&[]);
         self.refresh_state();
         self.focus_view();
@@ -1631,6 +1872,62 @@ impl Browser {
             .as_ref()
             .map(|(branch, _)| branch.clone())
             .filter(|branch| !branch.is_empty())
+    }
+
+    fn start_thumb_polling(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(70), move || {
+            let Some(browser) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            browser.poll_thumbs();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn poll_thumbs(&self) {
+        loop {
+            let message = self.thumb_rx.borrow().try_recv();
+            match message {
+                Ok((path, key, result)) => {
+                    self.thumbs.finish_job();
+                    let texture = result.ok().map(|decoded| {
+                        let bytes = glib::Bytes::from_owned(decoded.pixels);
+                        gdk::MemoryTexture::new(
+                            decoded.width,
+                            decoded.height,
+                            gdk::MemoryFormat::R8g8b8a8,
+                            &bytes,
+                            decoded.width as usize * 4,
+                        )
+                    });
+                    let ready_texture = {
+                        let mut inner = self.thumbs.inner.borrow_mut();
+                        match inner.cache.get_mut(&path) {
+                            Some(entry)
+                                if entry.key == key
+                                    && matches!(entry.state, ThumbState::Pending) =>
+                            {
+                                entry.state = match texture {
+                                    Some(texture) => ThumbState::Ready(texture),
+                                    None => ThumbState::Failed,
+                                };
+                                match &entry.state {
+                                    ThumbState::Ready(texture) => Some(texture.clone()),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(texture) = ready_texture {
+                        self.thumbs.apply_ready(&path, key, &texture);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
     }
 
     fn start_git_status(self: &Rc<Self>) {

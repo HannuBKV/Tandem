@@ -33,6 +33,7 @@ pub mod session;
 pub mod sidebar;
 pub mod sync;
 pub mod terminal;
+pub mod thumbs;
 pub mod transfer;
 pub mod undo;
 pub mod window;

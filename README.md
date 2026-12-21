@@ -127,11 +127,15 @@ icon theme.
   immediate subfolders, a filterable command palette (Ctrl+Shift+P), a flat
   recursive view with path filtering, and linked tabs that mirror relative
   paths between panes.
-- **Previews** — Space toggles a preview panel for images, text and file
-  details, PDF page 1 (`pdftocairo`), the first video frame (GStreamer), and
-  CPU-rendered isometric thumbnails for GLB, OBJ and FBX models with vertex and
-  triangle counts. Work runs on worker threads with generation guards, and
-  missing helpers fall back to the info page with an explanation.
+- **Previews** — the grid view shows real image thumbnails (JPEG, PNG, WebP,
+  GIF, BMP, TIFF, SVG up to 32 MB) decoded on worker threads into centered
+  72 px squares, updating cells in place as they finish and falling back to
+  file-type icons while loading or on failure. Space toggles a preview panel
+  for images, text and file details, PDF page 1 (`pdftocairo`), the first
+  video frame (GStreamer), and CPU-rendered isometric thumbnails for GLB, OBJ
+  and FBX models with vertex and triangle counts. Work runs on worker threads
+  with generation guards, and missing helpers fall back to the info page with
+  an explanation.
 - **Embedded terminal and developer tools** — a VTE terminal per tab started in
   the tab's folder (F4); detection of Unreal Engine, Rust, Node.js, Python and
   Blender projects with explicit build actions shown in a toolbar popover,
@@ -443,8 +447,11 @@ defaults; location parsing; natural sorting; filename filtering.
   non-empty directory with another directory can fail and is reported.
 - Filename filter matches file names only (not paths or content); hidden
   files are filtered out unless `Ctrl+H` is on.
-- There is no thumbnail generation for images in grid view (icons are shown;
-  the preview panel shows the actual image).
+- Image thumbnails are generated for the grid view only (list view keeps
+  file-type icons). They are decoded at up to 3 at a time on worker threads,
+  capped at 32 MB per file, shown as first-frame centered squares, and ignore
+  EXIF rotation; remote/archive files and failed decodes fall back to the
+  generic icon. The cache is cleared when navigating to another folder.
 
 ## Source layout
 
@@ -453,7 +460,8 @@ defaults; location parsing; natural sorting; filename filtering.
 | `src/main.rs`, `src/app.rs` | Entry point, `AdwApplication`, CSS loading |
 | `src/window.rs` | Main window state, actions, key controller, tandem toggle, session build/save, workspaces, linked tabs, quick switcher entry points, batch rename dialog, project-action chooser, Hermes launcher, sync/dupes/checksum/undo/custom-action/shortcut dialogs |
 | `src/pane.rs` | Pane: tab bar/view, toolbar, breadcrumbs, location/filter entries, project button popover, status bar, terminal per tab, tab replacement for workspaces |
-| `src/browser.rs` | Directory model (`GtkDirectoryList` → filter → sort → multi-selection), list/grid views, history, filtering, preview integration, DnD, remote mount/reload, archive opening, content-search and flat pages, Git badge polling, selection movement helpers |
+| `src/browser.rs` | Directory model (`GtkDirectoryList` → filter → sort → multi-selection), list/grid views, grid image thumbnails (worker cache, in-place cell updates), history, filtering, preview integration, DnD, remote mount/reload, archive opening, content-search and flat pages, Git badge polling, selection movement helpers |
+| `src/thumbs.rs` | Image candidate detection and worker-side decode/scale into square RGBA thumbnails |
 | `src/preview.rs` | Preview panel (image, PDF, video first frame, 3D model thumbnail, text, info), async workers with generation tokens |
 | `src/search.rs`, `src/search_ui.rs` | Ripgrep argument building/vimgrep parsing/runner; embedded content-search page |
 | `src/flat.rs`, `src/flat_ui.rs` | Flat recursive scan/filter (worker thread); embedded flat-view page |
