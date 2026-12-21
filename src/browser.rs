@@ -1423,7 +1423,20 @@ impl Browser {
 
     pub fn reveal_path(self: &Rc<Self>, path: &Path) {
         let uri = gio::File::for_path(path).uri().to_string();
-        self.reveal_uri_from(path.to_path_buf(), uri, 10);
+        self.reveal_uri_from(path.to_path_buf(), uri, 25);
+    }
+
+    /// Reload the current listing and select `path` once it appears.
+    ///
+    /// Own file operations rewrite entries via temp files and renames, which
+    /// GtkDirectoryList's monitor does not reflect reliably; reload explicitly
+    /// instead of waiting for inotify.
+    pub fn reload_and_reveal(self: &Rc<Self>, path: &Path) {
+        self.reload_or_remount();
+        if self.flat.is_active() {
+            self.flat.rerun();
+        }
+        self.reveal_path(path);
     }
 
     fn reveal_uri_from(self: &Rc<Self>, _path: PathBuf, uri: String, attempts_left: u32) {

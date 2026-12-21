@@ -1138,7 +1138,7 @@ impl WindowState {
             move |name| match ops::create_folder(&dir, &name) {
                 Ok(path) => {
                     ws.push_undo(UndoOp::NewFolder { path: path.clone() });
-                    browser_clone.reveal_path(&path);
+                    browser_clone.reload_and_reveal(&path);
                 }
                 Err(err) => {
                     ws.error_dialog("Couldn't Create Folder", &err.message);
@@ -1186,7 +1186,7 @@ impl WindowState {
                         from: src_path.clone(),
                         to: new_path.clone(),
                     });
-                    browser_clone.reveal_path(&new_path);
+                    browser_clone.reload_and_reveal(&new_path);
                 }
                 Err(err) if err.kind == OpErrorKind::Exists => {
                     let ws2 = ws.clone();
@@ -1207,7 +1207,7 @@ impl WindowState {
                                     from: src2.clone(),
                                     to: new_path.clone(),
                                 });
-                                browser2.reveal_path(&new_path);
+                                browser2.reload_and_reveal(&new_path);
                             }
                             Err(err) => {
                                 ws2.error_dialog("Couldn't Rename", &err.message);
@@ -1498,7 +1498,7 @@ impl WindowState {
                                 if n == 1 { "" } else { "s" }
                             ));
                             if let Some(first) = paths.first() {
-                                browser.reveal_path(first);
+                                browser.reload_and_reveal(first);
                             }
                         }
                         Err(err) => ws.error_dialog("Couldn't Batch Rename", &err.message),
@@ -2491,6 +2491,22 @@ impl WindowState {
         }
     }
 
+    /// Reload every tab (in both panes, including the hidden one in single
+    /// column mode) whose folder is one of `dirs`.
+    pub fn refresh_dirs(&self, dirs: &[PathBuf]) {
+        if dirs.is_empty() || self.panes.get().is_none() {
+            return;
+        }
+        let wanted: Vec<PathBuf> = dirs
+            .iter()
+            .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+            .collect();
+        for pane in [self.pane(0), self.pane(1)] {
+            pane.reload_matching_dirs(&wanted);
+        }
+        self.update_actions();
+    }
+
     pub fn sync_to_other_pane_dialog(self: &Rc<Self>) {
         let Some(src_browser) = self.active_browser() else {
             return;
@@ -2636,6 +2652,7 @@ impl WindowState {
         dst_browser: Rc<Browser>,
     ) {
         let (tx, rx) = mpsc::channel();
+        let sync_roots = vec![plan.source_root.clone(), plan.dest_root.clone()];
         std::thread::spawn(move || {
             let report = sync::apply_sync(&plan);
             let _ = tx.send(report);
@@ -2666,7 +2683,7 @@ impl WindowState {
                     }
                     src_browser.reload_or_remount();
                     dst_browser.reload_or_remount();
-                    ws.update_actions();
+                    ws.refresh_dirs(&sync_roots);
                     glib::ControlFlow::Break
                 }
                 Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -3553,7 +3570,12 @@ impl WindowState {
         }
         if !trashed.is_empty() {
             let n = trashed.len();
+            let dirs: Vec<PathBuf> = trashed
+                .iter()
+                .filter_map(|path| path.parent().map(|parent| parent.to_path_buf()))
+                .collect();
             self.push_undo(UndoOp::Trash { originals: trashed });
+            self.refresh_dirs(&dirs);
             self.toast(&format!(
                 "Moved {n} item{} to Trash — Ctrl+Z to undo",
                 if n == 1 { "" } else { "s" }

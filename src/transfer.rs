@@ -81,6 +81,8 @@ struct TmState {
     cancel: Arc<AtomicBool>,
     rx: Option<Receiver<UiEvent>>,
     polling: bool,
+    /// Source/destination folders to refresh when the current op finishes.
+    affected_dirs: Vec<PathBuf>,
 }
 
 pub struct TransferManager {
@@ -174,6 +176,7 @@ impl TransferManager {
                 cancel: Arc::new(AtomicBool::new(false)),
                 rx: None,
                 polling: false,
+                affected_dirs: Vec::new(),
             })),
             window,
         });
@@ -302,10 +305,22 @@ impl TransferManager {
         let cancel = Arc::new(AtomicBool::new(false));
         let policy = Arc::new(Mutex::new(None::<ConflictDecision>));
         {
+            let mut affected: Vec<PathBuf> = Vec::new();
+            if let Some(dest) = &request.dest_dir {
+                affected.push(dest.clone());
+            }
+            if matches!(request.kind, OpKind::Move | OpKind::Trash) {
+                for source in &request.sources {
+                    if let Some(parent) = source.parent() {
+                        affected.push(parent.to_path_buf());
+                    }
+                }
+            }
             let mut st = self.state.borrow_mut();
             st.running = true;
             st.cancel = cancel.clone();
             st.rx = Some(rx);
+            st.affected_dirs = affected;
         }
         self.root.set_visible(true);
         self.progress.set_fraction(0.0);
@@ -370,6 +385,8 @@ impl TransferManager {
             }
         }
         if let Some((kind, result, dest_label, source_count)) = done_event {
+            let affected = std::mem::take(&mut self.state.borrow_mut().affected_dirs);
+            self.window.refresh_dirs(&affected);
             self.handle_done(kind, result, &dest_label, source_count);
             let next = {
                 let mut st = self.state.borrow_mut();

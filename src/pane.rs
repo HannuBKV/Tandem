@@ -475,6 +475,20 @@ impl Pane {
         }
     }
 
+    /// Reload tabs currently showing any of the given directories.
+    pub fn reload_matching_dirs(&self, canonical_dirs: &[std::path::PathBuf]) {
+        let tabs: Vec<Rc<TabWidget>> = self.tabs.borrow().clone();
+        for tab in tabs {
+            let Some(path) = tab.browser.local_path() else {
+                continue;
+            };
+            let canonical = path.canonicalize().unwrap_or(path);
+            if canonical_dirs.contains(&canonical) {
+                tab.browser.reload_or_remount();
+            }
+        }
+    }
+
     pub fn tab_count(&self) -> usize {
         self.tab_view.n_pages().max(0) as usize
     }

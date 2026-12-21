@@ -820,6 +820,133 @@ fn v01_acceptance_scenarios_with_ui() {
         std::env::remove_var("TANDEM_HERMES");
     }
 
+    // --------------------------------------------------------------- 10 ----
+    // Listings refresh after file operations instead of going stale until
+    // navigating away and back (the GtkDirectoryList monitor misses temp/rename
+    // style operations). Also covers the hidden pane in single-column mode.
+    let refresh_dir = tmp.path().join("refresh-single");
+    let dest_dir = tmp.path().join("refresh-dest");
+    fs::create_dir_all(&refresh_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(refresh_dir.join(name), b"x").unwrap();
+    }
+    ws3.set_tandem(false);
+    ws3.set_active_pane(0);
+    lb0.navigate_file(gio::File::for_path(&refresh_dir), true);
+    lb1.navigate_file(gio::File::for_path(&dest_dir), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && lb0.item_count() == 2
+    }));
+    // External creation still arrives through the directory monitor.
+    fs::write(refresh_dir.join("c.txt"), b"x").unwrap();
+    assert!(
+        pump_until(Duration::from_secs(3), || {
+            lb0.item_names().iter().any(|n| n == "c.txt")
+        }),
+        "single-column listing missed external file: {:?}",
+        lb0.item_names()
+    );
+    // Trash action updates the visible single column immediately.
+    let pos = lb0.item_names().iter().position(|n| n == "b.txt").unwrap() as u32;
+    lb0.select_pos_for_test(pos);
+    ws3.activate("trash");
+    assert!(
+        pump_until(Duration::from_secs(5), || {
+            !lb0.item_names().iter().any(|n| n == "b.txt")
+        }),
+        "trash did not refresh the listing: {:?}",
+        lb0.item_names()
+    );
+    // New-folder / rename action path: reload + reveal selects the new name.
+    let new_folder = ops::create_folder(&refresh_dir, "Fresh Folder").unwrap();
+    lb0.reload_and_reveal(&new_folder);
+    assert!(
+        pump_until(Duration::from_secs(5), || {
+            lb0.item_names().iter().any(|n| n == "Fresh Folder")
+        }),
+        "reload_and_reveal missed the new folder: {:?}",
+        lb0.item_names()
+    );
+    let renamed = ops::rename_path(&new_folder, "Renamed Folder", false).unwrap();
+    lb0.reload_and_reveal(&renamed);
+    assert!(
+        pump_until(Duration::from_secs(5), || {
+            lb0.item_names().iter().any(|n| n == "Renamed Folder")
+                && !lb0.item_names().iter().any(|n| n == "Fresh Folder")
+        }),
+        "reload_and_reveal left stale rename state: {:?}",
+        lb0.item_names()
+    );
+    // The hidden pane in single-column mode refreshes too.
+    fs::write(dest_dir.join("hidden-refresh.txt"), b"x").unwrap();
+    ws3.refresh_dirs(std::slice::from_ref(&dest_dir));
+    assert!(
+        pump_until(Duration::from_secs(5), || {
+            lb1.item_names().iter().any(|n| n == "hidden-refresh.txt")
+        }),
+        "hidden pane did not refresh: {:?}",
+        lb1.item_names()
+    );
+
+    // Back to tandem: copy to the other pane refreshes both listings without
+    // navigating away.
+    fs::remove_file(dest_dir.join("hidden-refresh.txt")).unwrap();
+    ws3.set_tandem(true);
+    assert!(pump_until(Duration::from_secs(2), || {
+        ws3.settings.borrow().tandem
+    }));
+    lb1.navigate_file(gio::File::for_path(&dest_dir), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && lb0.item_count() == 3 && !lb1.is_loading() && lb1.item_count() == 0
+    }));
+    let pos = lb0.item_names().iter().position(|n| n == "a.txt").unwrap() as u32;
+    lb0.select_pos_for_test(pos);
+    ws3.activate("copy-other");
+    assert!(
+        pump_until(Duration::from_secs(10), || {
+            lb1.item_names().iter().any(|n| n == "a.txt")
+        }),
+        "copy did not refresh destination listing: l0={:?} l1={:?}",
+        lb0.item_names(),
+        lb1.item_names()
+    );
+    // Move removes the source row and adds the destination row live.
+    let pos = lb0.item_names().iter().position(|n| n == "c.txt").unwrap() as u32;
+    lb0.select_pos_for_test(pos);
+    ws3.activate("move-other");
+    assert!(
+        pump_until(Duration::from_secs(10), || {
+            !lb0.item_names().iter().any(|n| n == "c.txt")
+                && lb1.item_names().iter().any(|n| n == "c.txt")
+        }),
+        "move did not refresh both listings: l0={:?} l1={:?}",
+        lb0.item_names(),
+        lb1.item_names()
+    );
+
+    // Fresh tandem-mode copy (no prior single-column detach) also refreshes.
+    let src2 = tmp.path().join("refresh-src2");
+    let dst2 = tmp.path().join("refresh-dst2");
+    fs::create_dir_all(&src2).unwrap();
+    fs::create_dir_all(&dst2).unwrap();
+    fs::write(src2.join("s.txt"), b"x").unwrap();
+    ws3.set_active_pane(0);
+    lb0.navigate_file(gio::File::for_path(&src2), true);
+    lb1.navigate_file(gio::File::for_path(&dst2), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && lb0.item_count() == 1 && !lb1.is_loading() && lb1.item_count() == 0
+    }));
+    lb0.select_pos_for_test(0);
+    ws3.activate("copy-other");
+    assert!(
+        pump_until(Duration::from_secs(10), || {
+            lb1.item_names().iter().any(|n| n == "s.txt")
+        }),
+        "fresh copy did not refresh destination: {:?}",
+        lb1.item_names()
+    );
+
     // Sidebar is drag-resizable via a GtkPaned and remembers its width.
     ws3.set_sidebar_visible(true);
     assert!(
