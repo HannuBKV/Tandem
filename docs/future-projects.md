@@ -104,6 +104,29 @@ after collecting numbers; do not guess. Do not ship a "millions of files"
 claim without the benchmark harness. Effort: high; risk: large refactor of the
 browser model that must keep tabs, history, selection and preview behaviour.
 
+## GPU acceleration for 3D thumbnails
+
+The v0.4 preview path renders GLB/OBJ/FBX thumbnails on the CPU with a
+flat-shaded software rasterizer (512×384 RGBA). `examples/bench_model3d.rs`
+measured on the development host (Intel Core i9-14900KF, single thread):
+
+| Triangles | Render (ms) | Triangles/s |
+| ---: | ---: | ---: |
+| 2,048 | 2.0 | 1.0 M |
+| 8,192 | 2.3 | 3.5 M |
+| 20,000 | 2.2 | 9.0 M |
+| 45,000 | 3.4 | 13.4 M |
+| 96,800 | 5.3 | 18.3 M |
+| 199,712 | 9.7 | 20.7 M |
+
+OBJ parsing stayed under 5 ms up to 45,000 triangles. For one-shot preview
+thumbnails this is well inside interactive latency, so **GPU acceleration is
+not warranted for the preview feature** — adding a GL context inside a GTK4
+window would add a rendering surface and driver-dependent failure modes for no
+user-visible gain at these sizes. Revisit only if Tandem gains an interactive
+rotating viewport or needs to open multi-million-triangle scenes; at that point
+measure a dedicated OpenGL/Vulkan or offscreen GSK renderer project separately.
+
 ## Summary
 
 | Project | First step | Effort | Main risk |

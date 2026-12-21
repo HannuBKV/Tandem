@@ -684,6 +684,142 @@ fn v01_acceptance_scenarios_with_ui() {
         None
     );
 
+    // ---------------------------------------------------------------- 9 ----
+    // v0.4: project detection, ancestor-root resolution, OBJ preview, explicit
+    // terminal command execution and the Hermes launcher.
+    let proj = tmp.path().join("devproj");
+    fs::create_dir_all(proj.join("sub")).unwrap();
+    fs::write(
+        proj.join("package.json"),
+        r#"{"name":"uiproj","scripts":{"test":"printf node-script-ran > node-marker.txt","build":"echo build"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        proj.join("sub/model.obj"),
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 2 4\n",
+    )
+    .unwrap();
+    ws3.set_active_pane(0);
+    lb0.navigate_file(gio::File::for_path(&proj), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && lb0.item_count() == 2
+    }));
+    let info = ws3.pane(0).project_info().expect("Node project expected");
+    assert_eq!(info.kind, tandem::project::ProjectKind::Node);
+    assert_eq!(info.name, "uiproj");
+    let lines: Vec<String> = info.actions.iter().map(|a| a.command_line()).collect();
+    assert!(lines.contains(&"npm install".to_string()));
+    assert!(lines.contains(&"npm run test".to_string()));
+    assert!(lines.contains(&"npm run build".to_string()));
+
+    // Running the detected project action executes the script in the terminal.
+    let test_action = info
+        .actions
+        .iter()
+        .find(|a| a.command_line() == "npm run test")
+        .unwrap()
+        .clone();
+    let node_marker = proj.join("node-marker.txt");
+    ws3.run_project_action(proj.clone(), test_action);
+    assert!(
+        pump_until(Duration::from_secs(20), || node_marker.exists()),
+        "project action (npm run test) did not run"
+    );
+    assert_eq!(
+        fs::read_to_string(&node_marker).unwrap().trim(),
+        "node-script-ran"
+    );
+
+    // Let the directory monitor add the new file to the active listing before
+    // navigating away (settles the GtkDirectoryList monitor/set_file race).
+    assert!(pump_until(Duration::from_secs(5), || {
+        lb0.item_count() == 3 && lb0.item_names().iter().any(|n| n == "node-marker.txt")
+    }));
+
+    // A subfolder still resolves the nearest project root.
+    lb0.navigate_file(gio::File::for_path(proj.join("sub")), true);
+    assert!(
+        pump_until(Duration::from_secs(10), || {
+            !lb0.is_loading() && lb0.item_count() == 1
+        }),
+        "sub items={:?} loading={} err={:?}",
+        lb0.item_names(),
+        lb0.is_loading(),
+        lb0.error_text()
+    );
+    let sub_info = ws3.active_project().expect("ancestor project");
+    assert_eq!(sub_info.root, proj);
+    assert_eq!(sub_info.kind, tandem::project::ProjectKind::Node);
+
+    // CPU OBJ preview (no external helper needed).
+    let names = lb0.item_names();
+    let pos = names.iter().position(|n| n == "model.obj").unwrap() as u32;
+    lb0.set_preview_visible(true);
+    lb0.select_pos_for_test(pos);
+    assert!(
+        pump_until(Duration::from_secs(10), || {
+            lb0.preview.current_page().as_deref() == Some("image")
+                && lb0.preview.image_caption().starts_with("3D · OBJ")
+        }),
+        "OBJ preview failed: page={:?} caption={:?}",
+        lb0.preview.current_page(),
+        lb0.preview.image_caption()
+    );
+    assert_eq!(
+        lb0.preview.image_caption(),
+        "3D · OBJ · 4 vertices · 2 triangles"
+    );
+    lb0.set_preview_visible(false);
+
+    // Explicit command execution in the embedded terminal.
+    let terminal_marker = tmp.path().join("terminal-marker.txt");
+    let quoted_marker = tandem::project::shell_quote(&terminal_marker.to_string_lossy());
+    ws3.run_in_terminal(
+        proj.clone(),
+        &format!("printf 'ran-in-terminal' > {quoted_marker}"),
+    );
+    assert!(
+        pump_until(Duration::from_secs(15), || terminal_marker.exists()),
+        "terminal command did not run"
+    );
+    assert_eq!(
+        fs::read_to_string(&terminal_marker).unwrap(),
+        "ran-in-terminal"
+    );
+    assert!(ws3.pane(0).terminal_visible());
+
+    // Hermes launcher runs in the detected project root (even from a subfolder).
+    let hermes_script = tmp.path().join("mock-hermes.sh");
+    let hermes_marker = tmp.path().join("hermes-marker.txt");
+    let quoted_hermes_marker = tandem::project::shell_quote(&hermes_marker.to_string_lossy());
+    fs::write(
+        &hermes_script,
+        format!("#!/bin/sh\npwd > {quoted_hermes_marker}\n"),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hermes_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    unsafe {
+        std::env::set_var("TANDEM_HERMES", &hermes_script);
+    }
+    ws3.launch_hermes();
+    assert!(
+        pump_until(Duration::from_secs(20), || hermes_marker.exists()),
+        "Hermes launcher did not run"
+    );
+    let launched_from = fs::read_to_string(&hermes_marker).unwrap();
+    assert_eq!(
+        std::path::Path::new(launched_from.trim())
+            .canonicalize()
+            .unwrap(),
+        proj.canonicalize().unwrap()
+    );
+    unsafe {
+        std::env::remove_var("TANDEM_HERMES");
+    }
+
     let _ = std::any::type_name::<gtk::Widget>();
 }
 

@@ -12,6 +12,7 @@ use libadwaita::prelude::*;
 use crate::browser::Browser;
 use crate::format::{self, Crumb};
 use crate::location::{LocationTarget, resolve_location};
+use crate::project::{self, ProjectInfo};
 use crate::session::{PaneSession, TabSession, ViewMode};
 use crate::terminal::TerminalPane;
 use crate::window::WindowState;
@@ -34,6 +35,7 @@ pub struct PaneUi {
     pub filter_entry: gtk::SearchEntry,
     pub filter_btn: gtk::Button,
     pub view_btn: gtk::Button,
+    pub project_btn: gtk::MenuButton,
     pub menu_btn: gtk::MenuButton,
     pub status_label: gtk::Label,
 }
@@ -42,6 +44,7 @@ struct PaneState {
     location_editing: bool,
     syncing: bool,
     crumbs: Vec<Crumb>,
+    project_cache: Option<(std::path::PathBuf, Option<ProjectInfo>)>,
 }
 
 pub struct Pane {
@@ -51,6 +54,7 @@ pub struct Pane {
     pub tab_bar: libadwaita::TabBar,
     pub ui: PaneUi,
     pub window: Rc<WindowState>,
+    project_popover: gtk::Popover,
     tabs: RefCell<Vec<Rc<TabWidget>>>,
     state: RefCell<PaneState>,
 }
@@ -132,6 +136,16 @@ impl Pane {
         let view_btn = gtk::Button::from_icon_name("view-grid-symbolic");
         view_btn.set_tooltip_text(Some("Switch to Grid View (Ctrl+2)"));
         view_btn.add_css_class("flat");
+        let project_btn = gtk::MenuButton::new();
+        project_btn.set_icon_name("applications-engineering-symbolic");
+        project_btn.set_has_frame(false);
+        project_btn.add_css_class("flat");
+        project_btn.set_tooltip_text(Some("Project actions"));
+        project_btn.set_visible(false);
+        let project_popover = gtk::Popover::new();
+        project_popover.set_size_request(340, -1);
+        project_popover.add_css_class("project-popover");
+        project_btn.set_popover(Some(&project_popover));
         let menu_btn = gtk::MenuButton::new();
         menu_btn.set_icon_name("open-menu-symbolic");
         menu_btn.set_menu_model(Some(&crate::menus::pane_menu()));
@@ -151,6 +165,7 @@ impl Pane {
         toolbar.append(&stack);
         toolbar.append(&filter_btn);
         toolbar.append(&view_btn);
+        toolbar.append(&project_btn);
         toolbar.append(&menu_btn);
 
         let status_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -188,17 +203,28 @@ impl Pane {
                 filter_entry,
                 filter_btn,
                 view_btn,
+                project_btn,
                 menu_btn,
                 status_label,
             },
             window,
+            project_popover,
             tabs: RefCell::new(Vec::new()),
             state: RefCell::new(PaneState {
                 location_editing: false,
                 syncing: false,
                 crumbs: Vec::new(),
+                project_cache: None,
             }),
         });
+        {
+            let weak = Rc::downgrade(&pane);
+            pane.project_popover.connect_show(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    p.refresh_project_popover();
+                }
+            });
+        }
         pane.connect_events(new_tab_btn);
         // Build tabs from the session (or a single Home tab).
         let sessions: Vec<TabSession> = if session.tabs.is_empty() {
@@ -622,6 +648,148 @@ impl Pane {
         if self.ui.status_label.text().as_str() != status {
             self.ui.status_label.set_text(&status);
         }
+
+        // Project badge: cached per active folder so filtering/selection does
+        // not re-read markers or package.json on every toolbar sync.
+        let info = match browser.local_path() {
+            Some(path) => {
+                let cached = self.state.borrow().project_cache.clone();
+                match cached {
+                    Some((cached_path, cached_info)) if cached_path == path => cached_info,
+                    _ => {
+                        let detected = project::detect_project_root(&path);
+                        self.state.borrow_mut().project_cache = Some((path, detected.clone()));
+                        detected
+                    }
+                }
+            }
+            None => None,
+        };
+        let has_actions = info
+            .as_ref()
+            .map(|project| !project.actions.is_empty())
+            .unwrap_or(false);
+        self.ui.project_btn.set_visible(has_actions);
+        if let Some(project) = &info {
+            self.ui.project_btn.set_tooltip_text(Some(&format!(
+                "Project: {} — build actions",
+                project.summary()
+            )));
+        }
+    }
+
+    /// Detected project for the active folder (test hook / actions).
+    pub fn project_info(&self) -> Option<ProjectInfo> {
+        let browser = self.active_browser()?;
+        let path = browser.local_path()?;
+        project::detect_project_root(&path)
+    }
+
+    fn refresh_project_popover(self: &Rc<Self>) {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.set_margin_top(10);
+        content.set_margin_bottom(10);
+        content.set_margin_start(10);
+        content.set_margin_end(10);
+        let Some(info) = self.project_info() else {
+            let label = gtk::Label::new(Some(
+                "No supported project detected in this folder.\nSupported: Rust, Node.js, Python, Unreal Engine, Blender.",
+            ));
+            label.set_wrap(true);
+            label.set_xalign(0.0);
+            label.add_css_class("dim-label");
+            content.append(&label);
+            self.project_popover.set_child(Some(&content));
+            return;
+        };
+        let title = gtk::Label::new(Some(&format!("{} — {}", info.kind.label(), info.name)));
+        title.set_xalign(0.0);
+        title.add_css_class("heading");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        content.append(&title);
+        let path = gtk::Label::new(Some(&format::shorten_home(&info.root)));
+        path.set_xalign(0.0);
+        path.add_css_class("caption");
+        path.add_css_class("dim-label");
+        path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        content.append(&path);
+        for note in &info.notes {
+            let note_label = gtk::Label::new(Some(note));
+            note_label.set_wrap(true);
+            note_label.set_xalign(0.0);
+            note_label.set_max_width_chars(42);
+            note_label.add_css_class("caption");
+            note_label.add_css_class("dim-label");
+            content.append(&note_label);
+        }
+        content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        if info.actions.is_empty() {
+            let label = gtk::Label::new(Some("This project has no actions."));
+            label.set_xalign(0.0);
+            label.add_css_class("dim-label");
+            content.append(&label);
+        }
+        for action in &info.actions {
+            let btn = gtk::Button::new();
+            btn.add_css_class("flat");
+            btn.set_halign(gtk::Align::Fill);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let icon = gtk::Image::from_icon_name("system-run-symbolic");
+            icon.set_valign(gtk::Align::Start);
+            let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            text.set_hexpand(true);
+            let label = gtk::Label::new(Some(&action.label));
+            label.set_xalign(0.0);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let command = gtk::Label::new(Some(&action.command_line()));
+            command.set_xalign(0.0);
+            command.add_css_class("caption");
+            command.add_css_class("dim-label");
+            command.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            text.append(&label);
+            text.append(&command);
+            row.append(&icon);
+            row.append(&text);
+            btn.set_child(Some(&row));
+            btn.set_tooltip_text(Some(&action.description));
+            let weak = Rc::downgrade(self);
+            let popover = self.project_popover.clone();
+            let root = info.root.clone();
+            let action = action.clone();
+            btn.connect_clicked(move |_| {
+                popover.popdown();
+                if let Some(pane) = weak.upgrade() {
+                    pane.window.run_project_action(root.clone(), action.clone());
+                }
+            });
+            content.append(&btn);
+        }
+        self.project_popover.set_child(Some(&content));
+    }
+
+    /// Run an explicit command line in this pane's active tab terminal, opening
+    /// the terminal pane if needed.
+    pub fn run_in_terminal(self: &Rc<Self>, cwd: std::path::PathBuf, command: &str) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if !tab.terminal.is_visible() {
+            tab.terminal.set_visible_flag(true);
+            tab.terminal.root.set_visible(true);
+            let height = tab.root.height();
+            let position = tab.root.position();
+            if position <= 0 || height > 0 && position > height {
+                let new_pos = if height > 0 {
+                    (height - 260).max(140)
+                } else {
+                    360
+                };
+                tab.root.set_position(new_pos);
+            }
+        }
+        tab.terminal.run_command_line(Some(cwd), command);
+        tab.terminal.grab_terminal_focus();
+        self.window.update_actions();
     }
 
     fn rebuild_crumbs(self: &Rc<Self>, browser: &Rc<Browser>) {

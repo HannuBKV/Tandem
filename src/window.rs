@@ -24,6 +24,7 @@ use crate::keys::{self, BindAction, ShortcutsConfig, VimCmd};
 use crate::links::linked_target;
 use crate::ops::{self, OpErrorKind};
 use crate::pane::{Pane, TabWidget};
+use crate::project;
 use crate::quickjump::{QuickItem, QuickSwitcher};
 use crate::session::{self, Session, Settings, ViewMode, Workspace};
 use crate::sidebar::Sidebar;
@@ -440,6 +441,8 @@ impl WindowState {
         self.set_enabled("custom-actions-edit", true);
         self.set_enabled("custom-actions-run", local_dir && selection >= 1);
         self.set_enabled("customize-shortcuts", true);
+        self.set_enabled("project-actions", local_dir);
+        self.set_enabled("launch-hermes", local_dir);
 
         let settings = self.settings.borrow();
         self.set_bool_state("toggle-hidden", settings.show_hidden);
@@ -585,6 +588,8 @@ impl WindowState {
             WindowState::customize_shortcuts_dialog
         );
         simple_action!("undo", WindowState::undo_last);
+        simple_action!("project-actions", WindowState::open_project_actions_chooser);
+        simple_action!("launch-hermes", WindowState::launch_hermes);
 
         // Stateful boolean toggles handled via change-state.
         {
@@ -1847,6 +1852,39 @@ impl WindowState {
                 }
             }
         }
+        if let Some(info) = self.active_project() {
+            for action in &info.actions {
+                let w = self.clone();
+                let root = info.root.clone();
+                let action = action.clone();
+                items.push(QuickItem {
+                    title: format!("Project: {}", action.label),
+                    subtitle: format!("{} · {}", info.kind.label(), action.command_line()),
+                    icon: info.kind.icon().to_string(),
+                    keywords: format!(
+                        "project {} build run {} {}",
+                        info.kind.label(),
+                        info.name,
+                        action.label
+                    ),
+                    action: Rc::new(move || w.run_project_action(root.clone(), action.clone())),
+                });
+            }
+        }
+        push_cmd!(
+            "Project Actions…",
+            "Show detected project build actions",
+            "applications-engineering-symbolic",
+            "project build cargo npm python unreal blender",
+            |w| w.open_project_actions_chooser()
+        );
+        push_cmd!(
+            "Launch Hermes Here",
+            "Open Hermes in the active project folder",
+            "utilities-terminal-symbolic",
+            "hermes agent ai terminal",
+            |w| w.launch_hermes()
+        );
         push_cmd!(
             "One-Way Sync to Other Pane…",
             "Review and copy new/changed files to the opposite pane",
@@ -3264,6 +3302,102 @@ impl WindowState {
                 }
             },
         );
+    }
+
+    /// Project detected for the active folder (walks up to the nearest root).
+    pub fn active_project(&self) -> Option<project::ProjectInfo> {
+        let browser = self.active_browser()?;
+        let dir = browser.local_path()?;
+        project::detect_project_root(&dir)
+    }
+
+    pub fn open_project_actions_chooser(self: &Rc<Self>) {
+        let Some(info) = self.active_project() else {
+            self.toast(
+                "No supported project detected here (Rust, Node.js, Python, Unreal Engine, Blender)",
+            );
+            return;
+        };
+        if info.actions.is_empty() {
+            self.toast(
+                info.notes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "This project has no actions.".to_string())
+                    .as_str(),
+            );
+            return;
+        }
+        let Some(q) = self.quickjump.get().cloned() else {
+            return;
+        };
+        let items: Vec<QuickItem> = info
+            .actions
+            .iter()
+            .map(|action| {
+                let ws = self.clone();
+                let root = info.root.clone();
+                let action = action.clone();
+                QuickItem {
+                    title: action.label.clone(),
+                    subtitle: format!("{} · {}", info.kind.label(), action.command_line()),
+                    icon: info.kind.icon().to_string(),
+                    keywords: format!(
+                        "project {} build run {} {}",
+                        info.kind.label(),
+                        info.name,
+                        action.label
+                    ),
+                    action: Rc::new(move || ws.run_project_action(root.clone(), action.clone())),
+                }
+            })
+            .collect();
+        q.open(items, &format!("{} project actions…", info.kind.label()));
+    }
+
+    /// Explicitly run a detected project action in the active tab's terminal.
+    pub fn run_project_action(self: &Rc<Self>, root: PathBuf, action: project::ProjectAction) {
+        self.toast(&format!("Running “{}” in the terminal…", action.label));
+        self.active_pane()
+            .run_in_terminal(root, &action.command_line());
+    }
+
+    /// Run an explicit command line in the active pane's terminal.
+    pub fn run_in_terminal(self: &Rc<Self>, cwd: PathBuf, command: &str) {
+        self.active_pane().run_in_terminal(cwd, command);
+    }
+
+    /// Launch Hermes in the active project directory on demand.
+    pub fn launch_hermes(self: &Rc<Self>) {
+        let Some(browser) = self.active_browser() else {
+            return;
+        };
+        let Some(dir) = browser.local_path() else {
+            self.toast("Hermes can only launch in local folders");
+            return;
+        };
+        let root = project::detect_project_root(&dir)
+            .map(|info| info.root)
+            .unwrap_or(dir);
+        let configured = std::env::var("TANDEM_HERMES")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "hermes".to_string());
+        let mut parts = configured.split_whitespace();
+        let Some(program) = parts.next() else {
+            self.toast("TANDEM_HERMES is empty");
+            return;
+        };
+        let command = std::iter::once(project::shell_quote(program))
+            .chain(parts.map(project::shell_quote))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.active_pane().run_in_terminal(root.clone(), &command);
+        self.toast(&format!(
+            "Launching Hermes in “{}”…",
+            format::shorten_home(&root)
+        ));
     }
 
     pub fn record_recent(&self, file: &gio::File) {

@@ -11,7 +11,9 @@ linked tabs, saved workspaces, GVFS remote folders and archives, and PDF/video
 previews. v0.3 adds a reviewed one-way folder sync, duplicate detection,
 SHA-256 checksums, undo for rename/batch rename/new folder/Trash, a flat
 recursive view, configurable keyboard shortcuts, optional Vim navigation,
-custom actions, and Git status indicators.
+custom actions, and Git status indicators. v0.4 adds developer-project
+detection with explicit build actions, a Hermes launcher for the active project
+folder, and CPU 3D previews for GLB, OBJ and FBX assets.
 
 ## Stack and versions (verified on this host)
 
@@ -25,7 +27,7 @@ custom actions, and Git status indicators.
 | GLib / GIO | 2.88.0 (`libglib2.0-dev` / `libgio-2.0-dev` 2.88.0-1ubuntu0.1) |
 | gdk-pixbuf | 2.44.5 (`libgdk-pixbuf-2.0-dev`, already present) |
 | Rust / Cargo | 1.100.1 |
-| Rust crates | `gtk4` 0.11.5 (feature `gnome_50`), `libadwaita` 0.9.2 (features `v1_9`, `gtk_v4_22`), `vte4` 0.10.0 (`v0_84`), `gio` 0.22 (feature `v2_88`), `glib` 0.22, `gdk-pixbuf` 0.22, `serde` 1, `serde_json` 1, `sha2` 0.10; dev: `tempfile` 3 |
+| Rust crates | `gtk4` 0.11.5 (feature `gnome_50`), `libadwaita` 0.9.2 (features `v1_9`, `gtk_v4_22`), `vte4` 0.10.0 (`v0_84`), `gio` 0.22 (feature `v2_88`), `glib` 0.22, `gdk-pixbuf` 0.22, `serde` 1, `serde_json` 1, `sha2` 0.10, `flate2` 1 (pure-Rust zlib for compressed FBX arrays); dev: `tempfile` 3 |
 
 ### System packages
 
@@ -65,7 +67,7 @@ All are written atomically (temp file + rename) and ignored when corrupt.
 
 ```bash
 scripts/build-deb.sh                       # cargo build --release + dpkg-deb
-sudo apt install ./dist/tandem_0.3.0_amd64.deb
+sudo apt install ./dist/tandem_0.4.0_amd64.deb
 ```
 
 The script stages and builds `dist/tandem_<version>_<arch>.deb` (ignored by git)
@@ -245,6 +247,76 @@ icon theme.
   remote-to-remote transfers, Office previews and performance on millions of
   entries with recommended scope, effort and risks.
 
+## v0.4 features
+
+- [x] **Developer project detection** — the active local folder is checked
+  (and its ancestors up to `$HOME`, max 12 levels) for markers, in this order:
+  **Unreal Engine** (`*.uproject`), **Rust** (`Cargo.toml`), **Node.js**
+  (`package.json`), **Python** (`pyproject.toml`, `setup.py`, `setup.cfg`,
+  `requirements.txt`, `Pipfile`, `pytest.ini`, `tox.ini`) and **Blender**
+  (`*.blend` files in the folder). The pane toolbar shows a project button when
+  the project has actions; its popover lists the project kind/name/root, notes
+  and each action with the exact command line before you click it.
+- [x] **Explicit build actions** — actions are never run automatically:
+  - Rust: `cargo build`, `cargo test`, `cargo clippy --all-targets`.
+  - Node.js: package-manager detection (`pnpm-lock.yaml`, `yarn.lock`,
+    `bun.lock`/`bun.lockb`, otherwise npm) → `<pm> install` plus
+    `<pm> run <script>` for common scripts (build, test, start, dev, lint,
+    check) followed by any other `package.json` scripts (up to 24).
+  - Python: `python3 -m pip install -r requirements.txt`, editable
+    `python3 -m pip install -e .`, `pipenv install`, and pytest
+    (`python3 -m pytest -q`) when tests/config are present.
+  - Unreal Engine: `UnrealEditor <project>.uproject`; when `UE_ROOT` (or a
+    conventional engine location) has
+    `Engine/Build/BatchFiles/Linux/Build.sh`, a build action for
+    `<Name>Editor Linux Development -project=<uproject>` is added; otherwise a
+    note explains how to enable it.
+  - Blender: open the most recently modified `.blend` in `blender`, plus open
+    Blender without a file.
+  Choose an action from the toolbar project popover, **Tools ▸ Project
+  Actions…** (searchable chooser) or the command palette; the command line is
+  sent to the active tab's embedded terminal (opening it if needed) with
+  `cd -- <project root> && <command>`, so output stays visible and Ctrl+C works.
+- [x] **Launch Hermes Here** — Tools ▸ Launch Hermes Here / command palette
+  opens the embedded terminal and starts `hermes` in the detected project root
+  (or the current folder when no project marker is found). Override the
+  executable with `TANDEM_HERMES=/path/to/hermes` if needed.
+- [x] **3D asset previews (GLB, OBJ, FBX)** — Space on a `.glb`, `.obj` or
+  `.fbx` renders a 512×384 flat-shaded, z-buffered isometric thumbnail on a
+  worker thread (CPU software rasterizer, no GPU/OpenGL) with a caption such as
+  `3D · OBJ · 8 vertices · 12 triangles`:
+  - **GLB** (glTF 2.0 binary): indexed and non-indexed triangle primitives,
+    `POSITION` float VEC3 accessors with byte strides, node `matrix` or
+    TRS (translation / quaternion rotation / scale) transforms, scene roots;
+    external buffers and Draco-compressed primitives show a clear error/skip.
+  - **OBJ**: `v` vertices, polygon `f` faces triangulated as fans, positive and
+    negative indices, `v/vt/vn` tokens, comments; faces referencing missing
+    vertices are rejected.
+  - **FBX**: binary FBX 32-bit and 64-bit (7500+) node records, nested
+    `Objects`/`Geometry` discovery, `Vertices` double/float arrays and
+    `PolygonVertexIndex` arrays (including zlib-compressed arrays via
+    `flate2`), polygon triangulation; ASCII FBX `Vertices` /
+    `PolygonVertexIndex` blocks are parsed as a fallback.
+  Previews are capped at 128 MiB files, 400,000 vertices and 800,000
+  triangles; larger or unsupported models fall back to the info page with an
+  explanation. `docs/future-projects.md` records the GPU decision.
+- [x] **3D thumbnail benchmark** — `examples/bench_model3d.rs`
+  (`cargo run --release --example bench_model3d`) measures the CPU path.
+  Measured on this host (Intel Core i9-14900KF, single thread, 512×384 RGBA):
+
+  | Triangles | Render (ms) | Triangles/s |
+  | ---: | ---: | ---: |
+  | 2,048 | 2.0 | 1.0 M |
+  | 8,192 | 2.3 | 3.5 M |
+  | 20,000 | 2.2 | 9.0 M |
+  | 45,000 | 3.4 | 13.4 M |
+  | 96,800 | 5.3 | 18.3 M |
+  | 199,712 | 9.7 | 20.7 M |
+
+  OBJ parsing measured 0.4 ms / 5,000 triangles, 1.6 ms / 20,000 and 4.1 ms /
+  45,000 (1.4 MiB source). CPU thumbnails are fast enough for previews at these
+  sizes, so GPU acceleration is not added in v0.4.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -347,6 +419,13 @@ it with a display, e.g.
    spawn path with `%f` expansion, and loading a customized `shortcuts.json`
    (`Ctrl+Alt+H` rebound for Toggle Hidden; the default `Ctrl+H` no longer
    matches).
+9. v0.4: Node.js project detection from `package.json` (npm actions incl.
+   scripts), executing the detected `npm run test` action in the real embedded
+   terminal and checking its output file, ancestor-root resolution from a
+   subfolder, CPU OBJ preview (`3D · OBJ · 4 vertices · 2 triangles`), explicit
+   `run_in_terminal` shell command with a marker file, and the Hermes launcher
+   with a mock `TANDEM_HERMES` script verifying it starts in the project root
+   even when browsing a subfolder.
 
 `tests/remote.rs` starts a small in-process WebDAV server, browses it through
 GVFS in a real window, turns the server off to check the error state, turns it
@@ -364,7 +443,14 @@ validation/persistence and Vim key mapping, custom action store/matching/
 argument expansion/validation, Git porcelain parsing (rename pairs, scoped
 subfolder, conflicts) plus a real temporary Git repository, undo rename/batch
 swap/new-folder guards, and `trashinfo` restore (latest entry, missing payload,
-existing target).
+existing target). v0.4 adds project detection tests for Rust (package name,
+ancestor lookup), Node (scripts ordering, npm/pnpm/yarn lock detection, no
+scripts note), Python (pip/pytest/Pipenv actions, empty-marker notes), Blender
+(newest `.blend` selection), Unreal Engine (with and without a fake engine
+`Build.sh`), shell quoting, and 3D tests for OBJ faces/negative indices,
+synthetic GLB (indexed, non-indexed, node translation and quaternion rotation),
+binary FBX 7400 and 7500+ fixtures (nested `Objects`/`Geometry`, zlib-compressed
+arrays), ASCII FBX, the z-buffered rasterizer and the preview caption.
 
 Test fixtures are disposable temp directories (and `/dev/shm` for the
 cross-device tests, skipped automatically when unavailable), with an isolated
@@ -468,6 +554,50 @@ defaults; location parsing; natural sorting; filename filtering.
   verified through their unit-tested planners and real UI hooks (Git, flat view,
   undo, custom spawn, shortcut loading); the modal dialogs' buttons were not
   clicked through by the automation harness on this desktop.
+- v0.4 project detection is marker-based and reports at most one project per
+  folder, with precedence Unreal Engine → Rust → Node.js → Python → Blender.
+  It does not inspect Cargo workspaces, npm/pnpm workspaces, Python
+  environments, multiple `.uproject` files or nested monorepos beyond the
+  nearest ancestor. A folder containing only loose `.py` files is not detected
+  as a Python project. Node actions cap at 24 scripts and list scripts from the
+  top-level `package.json` only.
+- Project actions are built from static templates (no arbitrary shell
+  expansion, no environment setup, no virtualenv activation). Python and Node
+  actions assume `python3`, `pip`, `pipenv`, the detected package manager and
+  `UnrealEditor`/`blender` are on `PATH`. The Unreal build action is only
+  offered when `UE_ROOT`/common engine paths contain
+  `Engine/Build/BatchFiles/Linux/Build.sh`; detection and the generated command
+  line were tested against a synthetic engine layout, not a real Unreal Engine
+  installation, and Blender opening/rendering was not exercised against real
+  `.blend` files in automated tests. Actions do not report exit status or
+  capture output beyond what stays visible in the embedded terminal; if the
+  terminal's shell is busy, the command line is queued into it. No action
+  history, cancellation button or automatic execution is implemented.
+- Launch Hermes splits `TANDEM_HERMES` (or `hermes`) on whitespace, so quoted
+  arguments containing spaces are not supported there. Automated tests use a
+  mock executable to verify the working directory/project root; the real
+  interactive `hermes` TUI inside VTE was not launched by the test harness.
+  Launching is unavailable for remote/archive locations.
+- 3D previews are thumbnails only: the CPU rasterizer is flat shaded and ignores
+  textures, materials, UVs, vertex normals, skinning, morph targets and
+  animations. GLB external buffers, Draco compression and non-triangle
+  primitives are skipped/unsupported; FBX `Model` transforms, cameras, lights
+  and units are ignored (geometry is rendered in local coordinates); ASCII FBX
+  parsing expects `Vertices`/`PolygonVertexIndex` blocks. Real-world exotic FBX
+  exports and very large scenes may fail cleanly or render unrotated/offset
+  geometry. Parsing/render tests use synthetic OBJ/GLB/FBX fixtures (binary
+  7400/7500, compressed arrays, ASCII) plus an end-to-end OBJ preview in
+  `tests/ui.rs`; GLB/FBX were not exercised against files exported by DCC tools
+  and the 3D preview was snapshot-reviewed only for an OBJ cube. Files over
+  128 MiB / 400k vertices / 800k triangles are rejected with a note.
+- The 3D benchmark uses synthetic wavy grids on one host (i9-14900KF), so
+  absolute milliseconds vary by CPU; it justifies keeping previews CPU-only,
+  not a claim about interactive 3D rendering or GPU acceleration.
+- A GtkDirectoryList race was observed in the v0.4 UI test: creating a file in
+  the displayed folder and navigating away immediately can leave the old
+  folder's new entry mixed into the new listing until reload. The app test
+  waits for the directory monitor to deliver the change before navigating;
+  the GTK-level race is not worked around in the app.
 - Special files (FIFOs, sockets, device nodes) are skipped rather than copied.
 - Directory permissions are not preserved from the source (files keep their
   mode); copied directories receive default permissions.
@@ -483,10 +613,10 @@ defaults; location parsing; natural sorting; filename filtering.
 | File | Purpose |
 | --- | --- |
 | `src/main.rs`, `src/app.rs` | Entry point, `AdwApplication`, CSS loading |
-| `src/window.rs` | Main window state, actions, key controller, tandem toggle, session build/save, workspaces, linked tabs, quick switcher entry points, batch rename dialog |
-| `src/pane.rs` | Pane: tab bar/view, toolbar, breadcrumbs, location/filter entries, status bar, terminal per tab, tab replacement for workspaces |
+| `src/window.rs` | Main window state, actions, key controller, tandem toggle, session build/save, workspaces, linked tabs, quick switcher entry points, batch rename dialog, project-action chooser, Hermes launcher, sync/dupes/checksum/undo/custom-action/shortcut dialogs |
+| `src/pane.rs` | Pane: tab bar/view, toolbar, breadcrumbs, location/filter entries, project button popover, status bar, terminal per tab, tab replacement for workspaces |
 | `src/browser.rs` | Directory model (`GtkDirectoryList` → filter → sort → multi-selection), list/grid views, history, filtering, preview integration, DnD, remote mount/reload, archive opening, content-search and flat pages, Git badge polling, selection movement helpers |
-| `src/preview.rs` | Preview panel (image, PDF, video first frame, text, info), async workers with generation tokens |
+| `src/preview.rs` | Preview panel (image, PDF, video first frame, 3D model thumbnail, text, info), async workers with generation tokens |
 | `src/search.rs`, `src/search_ui.rs` | Ripgrep argument building/vimgrep parsing/runner; embedded content-search page |
 | `src/flat.rs`, `src/flat_ui.rs` | Flat recursive scan/filter (worker thread); embedded flat-view page |
 | `src/gitstatus.rs` | `git status --porcelain=v1 -z` parsing and child mark aggregation (worker thread) |
@@ -496,11 +626,14 @@ defaults; location parsing; natural sorting; filename filtering.
 | `src/undo.rs` | Undo operations for rename, batch rename, new folder and Trash restore |
 | `src/keys.rs` | Shortcut action catalog, accelerator parsing/matching, `shortcuts.json`, Vim key mapping |
 | `src/actions.rs` | Custom action definitions, matching, token expansion and `actions.json` |
+| `src/project.rs` | Unreal/Rust/Node/Python/Blender project detection, explicit action specs and shell quoting |
+| `src/model3d.rs` | Pure-CPU OBJ/GLB/FBX parsing and flat-shaded z-buffered RGBA thumbnail rasterizer |
+| `examples/bench_model3d.rs` | CPU 3D thumbnail benchmark (render + OBJ parse timings) |
 | `src/quickjump.rs` | Quick switcher popover used by Jump to Folder and the command palette |
 | `src/batch.rs` | Batch rename rules, name pattern tokens, collision/duplicate detection |
 | `src/links.rs` | Linked-tab relative path mapping |
 | `src/archive.rs` | Archive mount URI building/parsing, archive name detection |
-| `src/terminal.rs` | VTE terminal pane, on-demand shell spawn |
+| `src/terminal.rs` | VTE terminal pane, on-demand shell spawn, explicit command-line runner with queued input |
 | `src/sidebar.rs` | Places (with fallback folders), bookmarks, collapsible Devices section with remote mounts, eject handling |
 | `src/transfer.rs` | Transfer worker thread, progress bar, cancel, conflict dialog, result dialogs/toasts |
 | `src/dialogs.rs` | Rename/New Folder prompt, confirm/error dialogs, About, shortcuts window |
@@ -512,7 +645,7 @@ defaults; location parsing; natural sorting; filename filtering.
 | `src/format.rs` | Size/date/mode formatting, breadcrumbs, display names |
 | `style.css` | Focus ring, preview card, sidebar, rows, terminal padding |
 | `tests/ops.rs` | File-operation integration tests |
-| `tests/ui.rs` | GTK main-loop acceptance tests (8 scenarios: large dir switching, shell across tabs, unavailable location/bookmark restore, linked tabs, workspaces, archive browsing, PDF/video previews; v0.3 Git/flat/undo/Vim/custom-action/shortcut checks) |
+| `tests/ui.rs` | GTK main-loop acceptance tests (9 scenarios: large dir switching, shell across tabs, unavailable location/bookmark restore, linked tabs, workspaces, archive browsing, PDF/video previews; v0.3 Git/flat/undo/Vim/custom-action/shortcut checks; v0.4 project actions/terminal/OBJ preview/Hermes launcher) |
 | `tests/remote.rs` | WebDAV through GVFS: browse, disconnect error, reconnect recovery, subfolder navigation |
 | `packaging/` | Desktop entry, app icon, AppStream metainfo, Debian copyright |
 | `scripts/build-deb.sh` | Builds `dist/tandem_<version>_<arch>.deb` |

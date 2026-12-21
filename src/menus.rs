@@ -80,6 +80,17 @@ pub fn pane_menu() -> gio::Menu {
     );
     append_section(
         &menu,
+        Some("Project"),
+        &section(
+            None,
+            vec![
+                item("Project _Actions…", "win.project-actions", None),
+                item("Launch _Hermes Here", "win.launch-hermes", None),
+            ],
+        ),
+    );
+    append_section(
+        &menu,
         Some("Sort by"),
         &section(
             None,
@@ -141,6 +152,17 @@ pub fn main_menu() -> gio::Menu {
                 item("_Custom Actions…", "win.custom-actions-edit", None),
                 item("_Run Custom Action…", "win.custom-actions-run", None),
                 item("Customize _Shortcuts…", "win.customize-shortcuts", None),
+            ],
+        ),
+    );
+    append_section(
+        &menu,
+        Some("Project"),
+        &section(
+            None,
+            vec![
+                item("Project _Actions…", "win.project-actions", None),
+                item("Launch _Hermes Here", "win.launch-hermes", None),
             ],
         ),
     );

@@ -24,6 +24,11 @@
   <url type="homepage">https://github.com/HannuBKV/Tandem</url>
   <url type="bugtracker">https://github.com/HannuBKV/Tandem/issues</url>
   <releases>
+    <release version="0.4.0" date="2026-12-21">
+      <description>
+        <p>Developer features: Unreal Engine, Rust, Node.js, Python and Blender project detection with explicit build actions run in the embedded terminal; Launch Hermes Here; CPU 3D previews for GLB, OBJ and FBX assets with a benchmark.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-21">
       <description>
         <p>Advanced tools: reviewed one-way folder sync with SHA-256 verification, duplicate detection, SHA-256 checksums, undo for supported operations, flat recursive view, configurable shortcuts, optional Vim navigation, custom actions and Git status indicators.</p>

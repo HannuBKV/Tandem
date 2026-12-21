@@ -19,6 +19,8 @@ struct TermState {
     exited: bool,
     spawned_cwd: Option<PathBuf>,
     visible: Cell<bool>,
+    /// Command line queued until the freshly spawned shell has a PTY.
+    pending_input: RefCell<Option<String>>,
 }
 
 pub struct TerminalPane {
@@ -60,6 +62,7 @@ impl TerminalPane {
             exited: false,
             spawned_cwd: None,
             visible: Cell::new(false),
+            pending_input: RefCell::new(None),
         }));
 
         let pane = Rc::new(TerminalPane {
@@ -154,16 +157,53 @@ impl TerminalPane {
             move |result| match result {
                 Ok(pid) => {
                     state.borrow_mut().child = Some(pid);
+                    let pending = state.borrow().pending_input.borrow_mut().take();
                     if let Some(pane) = weak.upgrade() {
+                        if let Some(text) = pending {
+                            pane.terminal.feed_child(text.as_bytes());
+                        }
                         pane.window.update_actions();
                     }
                 }
                 Err(err) => {
                     state.borrow_mut().exited = true;
+                    state.borrow().pending_input.borrow_mut().take();
                     window.toast(&format!("Couldn't start the terminal: {}", err.message()));
                 }
             },
         );
+    }
+
+    /// Run an explicit command line in the tab's terminal, starting a shell in
+    /// `cwd` if needed. A running shell receives `cd -- <cwd> && <command>`;
+    /// output stays visible and the command can be interrupted with Ctrl+C.
+    pub fn run_command_line(self: &Rc<Self>, cwd: Option<PathBuf>, command: &str) {
+        let Some(cwd) = cwd else {
+            self.message
+                .set_text("Commands can only run in local folders.");
+            self.root.set_visible_child_name("message");
+            return;
+        };
+        if !cwd.is_dir() {
+            self.message.set_text(&format!(
+                "The folder {} is not available, so the command can't run here.",
+                cwd.display()
+            ));
+            self.root.set_visible_child_name("message");
+            return;
+        }
+        let line = format!(
+            "cd -- {} && {}\n",
+            crate::project::shell_quote(&cwd.to_string_lossy()),
+            command
+        );
+        if self.is_running() {
+            self.root.set_visible_child_name("terminal");
+            self.terminal.feed_child(line.as_bytes());
+        } else {
+            self.state.borrow().pending_input.borrow_mut().replace(line);
+            self.ensure_shell(Some(cwd));
+        }
     }
 
     pub fn child_pid(&self) -> Option<glib::Pid> {

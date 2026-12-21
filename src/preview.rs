@@ -20,6 +20,7 @@ use gtk4 as gtk;
 use libadwaita::prelude::*;
 
 use crate::format;
+use crate::model3d::{self, ModelFormat};
 use crate::window::WindowState;
 
 const IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -373,6 +374,23 @@ impl PreviewPanel {
                     }
                     return;
                 }
+                if let Some(format) = is_model3d(info) {
+                    if size > model3d::MODEL_MAX_BYTES {
+                        inner.show_info(Some(&format!(
+                            "Model is too large to preview ({})",
+                            format::human_size(size)
+                        )));
+                        return;
+                    }
+                    match file.path() {
+                        Some(path) => {
+                            inner.stack.set_visible_child_name("loading");
+                            self.load_model3d(generation, path, format);
+                        }
+                        None => inner.show_info(Some("Preview is not available for remote files")),
+                    }
+                    return;
+                }
                 if is_text_file(info) {
                     if size > TEXT_MAX_FILE_BYTES {
                         inner.show_info(Some(&format!(
@@ -480,6 +498,22 @@ impl PreviewPanel {
                 let (w, h, pixels) = decoded?;
                 Ok((w, h, pixels, "PDF — page 1".to_string()))
             })();
+            let _ = tx.send(LoadResult::Media { generation, result });
+        });
+        self.start_polling();
+    }
+
+    fn load_model3d(
+        self: &Rc<Self>,
+        generation: u64,
+        path: std::path::PathBuf,
+        format: ModelFormat,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.inner.pending.replace(Some(rx));
+        std::thread::spawn(move || {
+            let result =
+                model3d::render_preview(&path, format, model3d::THUMB_WIDTH, model3d::THUMB_HEIGHT);
             let _ = tx.send(LoadResult::Media { generation, result });
         });
         self.start_polling();
@@ -955,6 +989,15 @@ fn parse_video_caption(text: &str) -> Option<String> {
     } else {
         Some(format!("Video · {}", parts.join(" · ")))
     }
+}
+
+/// Recognise GLB, OBJ and FBX by extension (content-type sniffing for OBJ is
+/// unreliable because text/plain would otherwise win over the 3D renderer).
+fn is_model3d(info: &gio::FileInfo) -> Option<ModelFormat> {
+    let name = info.name();
+    let name = name.to_string_lossy();
+    let path = std::path::Path::new(name.as_ref());
+    ModelFormat::from_path(path)
 }
 
 fn is_pdf(info: &gio::FileInfo) -> bool {
