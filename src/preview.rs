@@ -1,4 +1,4 @@
-//! Preview panel: images, text files and file details.
+//! Preview panel: images, PDFs, videos (first frame), text files and details.
 //!
 //! Decoding and file reads happen on worker threads; results carry a
 //! generation number so replies for an old selection are discarded.
@@ -6,9 +6,12 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gio::prelude::*;
 use gtk::gdk;
@@ -23,6 +26,8 @@ const IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const IMAGE_MAX_DIM: i32 = 512;
 const TEXT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const TEXT_READ_BYTES: u64 = 256 * 1024;
+const PDF_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum LoadResult {
     Image {
@@ -33,6 +38,11 @@ enum LoadResult {
         generation: u64,
         result: Result<(String, bool), String>,
     },
+    /// PDF page render or video first frame, plus a caption line.
+    Media {
+        generation: u64,
+        result: Result<(i32, i32, Vec<u8>, String), String>,
+    },
 }
 
 struct Inner {
@@ -40,6 +50,7 @@ struct Inner {
     stack: gtk::Stack,
     title: gtk::Label,
     picture: gtk::Picture,
+    image_note: gtk::Label,
     text_view: gtk::TextView,
     text_note: gtk::Label,
     info_icon: gtk::Image,
@@ -152,7 +163,8 @@ impl PreviewPanel {
         loading_box.append(&loading_label);
         stack.add_named(&centered_page(&loading_box), Some("loading"));
 
-        // Image page.
+        // Image page (also used for rendered PDF pages and video frames).
+        let image_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let picture = gtk::Picture::new();
         picture.set_content_fit(gtk::ContentFit::Contain);
         picture.set_can_shrink(true);
@@ -162,7 +174,16 @@ impl PreviewPanel {
         picture.set_margin_bottom(6);
         picture.set_margin_start(6);
         picture.set_margin_end(6);
-        stack.add_named(&picture, Some("image"));
+        let image_note = gtk::Label::new(None);
+        image_note.add_css_class("dim-label");
+        image_note.add_css_class("caption");
+        image_note.set_margin_start(10);
+        image_note.set_margin_end(10);
+        image_note.set_margin_bottom(8);
+        image_note.set_visible(false);
+        image_box.append(&picture);
+        image_box.append(&image_note);
+        stack.add_named(&image_box, Some("image"));
 
         // Text page.
         let text_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -235,13 +256,18 @@ impl PreviewPanel {
         info_scroll.set_child(Some(&info_box));
         stack.add_named(&info_scroll, Some("info"));
 
-        root.append(&stack);
+        let clamp = libadwaita::Clamp::new();
+        clamp.set_maximum_size(340);
+        clamp.set_tightening_threshold(300);
+        clamp.set_child(Some(&stack));
+        root.append(&clamp);
 
         let inner = Rc::new(Inner {
             generation: Cell::new(0),
             stack,
             title,
             picture,
+            image_note,
             text_view,
             text_note,
             info_icon,
@@ -262,6 +288,16 @@ impl PreviewPanel {
 
     fn set_title(&self, text: &str) {
         self.inner.title.set_text(text);
+    }
+
+    /// Visible stack page (for tests): "image", "text", "info", "loading", "empty".
+    pub fn current_page(&self) -> Option<String> {
+        self.inner.stack.visible_child_name().map(|s| s.to_string())
+    }
+
+    /// Caption shown under the image page (PDF / video summaries).
+    pub fn image_caption(&self) -> String {
+        self.inner.image_note.text().to_string()
     }
 
     /// Refresh the preview for the current selection.
@@ -292,7 +328,7 @@ impl PreviewPanel {
                     .content_type()
                     .map(|s| s.to_string())
                     .unwrap_or_default();
-                let size = info.size().max(0) as u64;
+                let size = format::file_size(info);
                 if content_type.starts_with("image/") {
                     if size > IMAGE_MAX_BYTES {
                         inner.show_info(Some(&format!(
@@ -305,6 +341,33 @@ impl PreviewPanel {
                         Some(path) => {
                             inner.stack.set_visible_child_name("loading");
                             self.load_image(generation, path);
+                        }
+                        None => inner.show_info(Some("Preview is not available for remote files")),
+                    }
+                    return;
+                }
+                if is_pdf(info) {
+                    if size > PDF_MAX_BYTES {
+                        inner.show_info(Some(&format!(
+                            "PDF is too large to preview ({})",
+                            format::human_size(size)
+                        )));
+                        return;
+                    }
+                    match file.path() {
+                        Some(path) => {
+                            inner.stack.set_visible_child_name("loading");
+                            self.load_pdf(generation, path);
+                        }
+                        None => inner.show_info(Some("Preview is not available for remote files")),
+                    }
+                    return;
+                }
+                if is_video(info) {
+                    match file.path() {
+                        Some(path) => {
+                            inner.stack.set_visible_child_name("loading");
+                            self.load_video(generation, path);
                         }
                         None => inner.show_info(Some("Preview is not available for remote files")),
                     }
@@ -334,7 +397,7 @@ impl PreviewPanel {
                 let mut total: u64 = 0;
                 for (info, _) in items {
                     if info.file_type() != gio::FileType::Directory {
-                        total += info.size().max(0) as u64;
+                        total += format::file_size(info);
                     }
                 }
                 inner
@@ -377,36 +440,101 @@ impl PreviewPanel {
         let (tx, rx) = mpsc::channel();
         self.inner.pending.replace(Some(rx));
         std::thread::spawn(move || {
-            let result = (|| -> Result<(i32, i32, Vec<u8>), String> {
-                let pixbuf = gdk_pixbuf::Pixbuf::from_file(&path)
-                    .map_err(|e| format!("Couldn't decode image: {e}"))?;
-                let (w, h) = (pixbuf.width(), pixbuf.height());
-                let pixbuf = if w > IMAGE_MAX_DIM || h > IMAGE_MAX_DIM {
-                    let scale = (IMAGE_MAX_DIM as f64 / w.max(h) as f64).min(1.0);
-                    let nw = ((w as f64 * scale).round() as i32).max(1);
-                    let nh = ((h as f64 * scale).round() as i32).max(1);
-                    pixbuf
-                        .scale_simple(nw, nh, gdk_pixbuf::InterpType::Bilinear)
-                        .ok_or_else(|| "Couldn't scale image".to_string())?
-                } else {
-                    pixbuf
-                };
-                let pixbuf = if !pixbuf.has_alpha() {
-                    pixbuf
-                        .add_alpha(false, 0, 0, 0)
-                        .map_err(|_| "Couldn't convert image".to_string())?
-                } else {
-                    pixbuf
-                };
-                if pixbuf.bits_per_sample() != 8 || pixbuf.n_channels() != 4 {
-                    return Err("No preview available".to_string());
-                }
-                let bytes = pixbuf
-                    .pixel_bytes()
-                    .ok_or_else(|| "No preview available".to_string())?;
-                Ok((pixbuf.width(), pixbuf.height(), bytes.as_ref().to_vec()))
-            })();
+            let result = decode_pixbuf_file(&path, IMAGE_MAX_DIM);
             let _ = tx.send(LoadResult::Image { generation, result });
+        });
+        self.start_polling();
+    }
+
+    fn load_pdf(self: &Rc<Self>, generation: u64, path: std::path::PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        self.inner.pending.replace(Some(rx));
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(i32, i32, Vec<u8>, String), String> {
+                let prefix = media_temp_path("pdf");
+                let out = with_png_suffix(&prefix);
+                let mut cmd = Command::new("pdftocairo");
+                cmd.args([
+                    "-png",
+                    "-f",
+                    "1",
+                    "-l",
+                    "1",
+                    "-scale-to",
+                    "1024",
+                    "-singlefile",
+                ]);
+                let status = run_tool(
+                    &mut cmd,
+                    Some(&path),
+                    Some(&prefix),
+                    MEDIA_TIMEOUT,
+                    "PDF preview needs pdftocairo (install poppler-utils)",
+                )?;
+                if !status {
+                    let _ = fs::remove_file(&out);
+                    return Err("Couldn't render the first PDF page".to_string());
+                }
+                let decoded = decode_pixbuf_file(&out, IMAGE_MAX_DIM);
+                let _ = fs::remove_file(&out);
+                let (w, h, pixels) = decoded?;
+                Ok((w, h, pixels, "PDF — page 1".to_string()))
+            })();
+            let _ = tx.send(LoadResult::Media { generation, result });
+        });
+        self.start_polling();
+    }
+
+    fn load_video(self: &Rc<Self>, generation: u64, path: std::path::PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        self.inner.pending.replace(Some(rx));
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(i32, i32, Vec<u8>, String), String> {
+                // gst-launch joins its argv into a pipeline description, so
+                // feed it a space-free symlink inside the cache directory.
+                let link = media_temp_path("video-in");
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink(&path, &link)
+                    .map_err(|e| format!("Couldn't prepare video preview: {e}"))?;
+                let out = media_temp_path("video-frame.png");
+                let location_in = format!("location={}", link.display());
+                let location_out = format!("location={}", out.display());
+                let mut cmd = Command::new("gst-launch-1.0");
+                cmd.args([
+                    "-q",
+                    "filesrc",
+                    location_in.as_str(),
+                    "!",
+                    "decodebin",
+                    "!",
+                    "videoconvert",
+                    "!",
+                    "pngenc",
+                    "snapshot=true",
+                    "!",
+                    "filesink",
+                    location_out.as_str(),
+                ]);
+                let ok = run_tool(
+                    &mut cmd,
+                    None,
+                    None,
+                    MEDIA_TIMEOUT,
+                    "Video preview needs GStreamer (gst-launch-1.0)",
+                );
+                let caption = probe_video_caption(&link);
+                let _ = fs::remove_file(&link);
+                let ok = ok?;
+                if !ok {
+                    let _ = fs::remove_file(&out);
+                    return Err("Couldn't decode a video frame".to_string());
+                }
+                let decoded = decode_pixbuf_file(&out, IMAGE_MAX_DIM);
+                let _ = fs::remove_file(&out);
+                let (w, h, pixels) = decoded?;
+                Ok((w, h, pixels, caption))
+            })();
+            let _ = tx.send(LoadResult::Media { generation, result });
         });
         self.start_polling();
     }
@@ -546,7 +674,7 @@ impl Inner {
             .set_text(&if info.file_type() == gio::FileType::Directory {
                 "—".to_string()
             } else {
-                format::human_size(info.size().max(0) as u64)
+                format::human_size(format::file_size(&info))
             });
         let mtime = info.attribute_uint64("time::modified") as i64;
         self.info_modified.set_text(&format::format_mtime(mtime));
@@ -593,7 +721,7 @@ impl Inner {
                                 .last_single
                                 .borrow()
                                 .as_ref()
-                                .map(|(info, _)| info.size().max(0) as u64)
+                                .map(|(info, _)| format::file_size(info))
                                 .unwrap_or(0);
                             self.text_note.set_text(&format!(
                                 "Showing the first {} of {}",
@@ -622,16 +750,25 @@ impl Inner {
                 }
                 match result {
                     Ok((width, height, pixels)) => {
-                        let bytes = glib::Bytes::from_owned(pixels);
-                        let texture = gdk::MemoryTexture::new(
-                            width,
-                            height,
-                            gdk::MemoryFormat::R8g8b8a8,
-                            &bytes,
-                            (width as usize) * 4,
-                        );
-                        self.picture.set_paintable(Some(&texture));
-                        self.stack.set_visible_child_name("image");
+                        self.show_picture(width, height, pixels, None);
+                    }
+                    Err(note) => {
+                        let note = if note == "No preview available" {
+                            None
+                        } else {
+                            Some(note.as_str())
+                        };
+                        self.show_info(note);
+                    }
+                }
+            }
+            LoadResult::Media { generation, result } => {
+                if generation != self.generation.get() {
+                    return;
+                }
+                match result {
+                    Ok((width, height, pixels, caption)) => {
+                        self.show_picture(width, height, pixels, Some(&caption));
                     }
                     Err(note) => {
                         let note = if note == "No preview available" {
@@ -644,5 +781,224 @@ impl Inner {
                 }
             }
         }
+    }
+
+    fn show_picture(&self, width: i32, height: i32, pixels: Vec<u8>, caption: Option<&str>) {
+        let bytes = glib::Bytes::from_owned(pixels);
+        let texture = gdk::MemoryTexture::new(
+            width,
+            height,
+            gdk::MemoryFormat::R8g8b8a8,
+            &bytes,
+            (width as usize) * 4,
+        );
+        self.picture.set_paintable(Some(&texture));
+        match caption {
+            Some(text) if !text.is_empty() => {
+                self.image_note.set_text(text);
+                self.image_note.set_visible(true);
+            }
+            _ => {
+                self.image_note.set_text("");
+                self.image_note.set_visible(false);
+            }
+        }
+        self.stack.set_visible_child_name("image");
+    }
+}
+
+fn decode_pixbuf_file(path: &Path, max_dim: i32) -> Result<(i32, i32, Vec<u8>), String> {
+    let pixbuf =
+        gdk_pixbuf::Pixbuf::from_file(path).map_err(|e| format!("Couldn't decode image: {e}"))?;
+    let (w, h) = (pixbuf.width(), pixbuf.height());
+    let pixbuf = if w > max_dim || h > max_dim {
+        let scale = (max_dim as f64 / w.max(h) as f64).min(1.0);
+        let nw = ((w as f64 * scale).round() as i32).max(1);
+        let nh = ((h as f64 * scale).round() as i32).max(1);
+        pixbuf
+            .scale_simple(nw, nh, gdk_pixbuf::InterpType::Bilinear)
+            .ok_or_else(|| "Couldn't scale image".to_string())?
+    } else {
+        pixbuf
+    };
+    let pixbuf = if !pixbuf.has_alpha() {
+        pixbuf
+            .add_alpha(false, 0, 0, 0)
+            .map_err(|_| "Couldn't convert image".to_string())?
+    } else {
+        pixbuf
+    };
+    if pixbuf.bits_per_sample() != 8 || pixbuf.n_channels() != 4 {
+        return Err("No preview available".to_string());
+    }
+    let bytes = pixbuf
+        .pixel_bytes()
+        .ok_or_else(|| "No preview available".to_string())?;
+    Ok((pixbuf.width(), pixbuf.height(), bytes.as_ref().to_vec()))
+}
+
+fn media_temp_path(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = glib::user_cache_dir().join("tandem-preview");
+    if fs::create_dir_all(&dir).is_err() {
+        let fallback = std::env::temp_dir().join("tandem-preview");
+        let _ = fs::create_dir_all(&fallback);
+        return fallback.join(format!("{tag}-{}-{seq}", std::process::id()));
+    }
+    dir.join(format!("{tag}-{}-{seq}", std::process::id()))
+}
+
+fn with_png_suffix(prefix: &Path) -> PathBuf {
+    let mut os = prefix.as_os_str().to_os_string();
+    os.push(".png");
+    PathBuf::from(os)
+}
+
+/// Run a helper tool with a timeout. `tail_a`/`tail_b` are appended to the
+/// argument list when provided (pdftocairo input and output prefix).
+fn run_tool(
+    base: &mut Command,
+    tail_a: Option<&Path>,
+    tail_b: Option<&Path>,
+    timeout: Duration,
+    missing_message: &str,
+) -> Result<bool, String> {
+    if let Some(a) = tail_a {
+        base.arg(a);
+    }
+    if let Some(b) = tail_b {
+        base.arg(b);
+    }
+    base.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match base.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_message.to_string());
+        }
+        Err(err) => return Err(format!("Couldn't start preview helper: {err}")),
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Preview timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(format!("Preview helper failed: {err}")),
+        }
+    }
+}
+
+fn probe_video_caption(input: &Path) -> String {
+    let output = Command::new("gst-discoverer-1.0")
+        .arg(input)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_video_caption(&text).unwrap_or_else(|| "Video preview".to_string())
+        }
+        _ => "Video preview".to_string(),
+    }
+}
+
+fn parse_video_caption(text: &str) -> Option<String> {
+    let mut duration: Option<String> = None;
+    let mut width: Option<i64> = None;
+    let mut height: Option<i64> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Duration:") {
+            let raw = rest.trim();
+            let hms = raw.split_whitespace().next().unwrap_or(raw);
+            let parts: Vec<&str> = hms.split(':').collect();
+            if parts.len() == 3 {
+                let h = parts[0].parse::<u64>().ok()?;
+                let m = parts[1].parse::<u64>().ok()?;
+                let s = parts[2]
+                    .split('.')
+                    .next()
+                    .unwrap_or("0")
+                    .parse::<u64>()
+                    .ok()?;
+                duration = Some(if h > 0 {
+                    format!("{h}:{m:02}:{s:02}")
+                } else {
+                    format!("{m}:{s:02}")
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("Width:") {
+            width = rest.trim().split([',', ' ']).next()?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Height:") {
+            height = rest.trim().split([',', ' ']).next()?.parse().ok();
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let (Some(w), Some(h)) = (width, height) {
+        parts.push(format!("{w}×{h}"));
+    }
+    if let Some(d) = duration {
+        parts.push(d);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("Video · {}", parts.join(" · ")))
+    }
+}
+
+fn is_pdf(info: &gio::FileInfo) -> bool {
+    let content_type = info
+        .content_type()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    content_type == "application/pdf"
+        || info
+            .name()
+            .to_string_lossy()
+            .to_lowercase()
+            .ends_with(".pdf")
+}
+
+fn is_video(info: &gio::FileInfo) -> bool {
+    let content_type = info
+        .content_type()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if content_type.starts_with("video/") {
+        return true;
+    }
+    let name = info.name().to_string_lossy().to_lowercase();
+    const EXTS: &[&str] = &[
+        "mp4", "m4v", "mkv", "webm", "mov", "avi", "ogv", "3gp", "flv", "mpg", "mpeg", "wmv",
+    ];
+    name.rsplit('.')
+        .next()
+        .map(|ext| name.contains('.') && EXTS.contains(&ext))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gst_discoverer_summary() {
+        let sample = "Analyzing file:///tmp/x.mp4\n\nDone discovering file:///tmp/x.mp4\n\nTopology:\n  container: Quicktime\n    video: H.264\n\nProperties:\n  Duration: 0:00:12.345000000\n  Seekable: yes\n  Video: H.264\n    Width: 640\n    Height: 360\n    Frame rate: 30/1\n";
+        assert_eq!(
+            parse_video_caption(sample).as_deref(),
+            Some("Video · 640×360 · 0:12")
+        );
+        assert_eq!(parse_video_caption("no properties here"), None);
     }
 }

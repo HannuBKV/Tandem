@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tandem::ops::{
     ConflictDecision, ConflictRequest, OpError, OpErrorKind, OpsContext, Progress, TestFaults,
-    copy_into_dir, create_folder, move_into_dir, rename_path, trash_path,
+    batch_rename, copy_into_dir, create_folder, move_into_dir, rename_path, trash_path,
 };
 
 const OLD: &[u8] = b"ORIGINAL-DESTINATION-CONTENT";
@@ -529,4 +529,59 @@ fn trash_failure_leaves_item_in_place() {
     assert_eq!(fs::read(&victim).unwrap(), b"precious");
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn batch_rename_swaps_cycles_and_validates_up_front() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("batch");
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    let b = dir.join("b.txt");
+    fs::write(&a, b"AAA").unwrap();
+    fs::write(&b, b"BBB").unwrap();
+
+    // Swap a.txt <-> b.txt through temp names.
+    let results = batch_rename(&[
+        (a.clone(), "b.txt".to_string()),
+        (b.clone(), "a.txt".to_string()),
+    ])
+    .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(fs::read(&a).unwrap(), b"BBB");
+    assert_eq!(fs::read(&b).unwrap(), b"AAA");
+    assert_no_temp_entries(&dir);
+
+    // Collision with an unrelated existing file is rejected before any rename.
+    let c = dir.join("c.txt");
+    fs::write(&c, b"CCC").unwrap();
+    fs::write(dir.join("taken.txt"), b"TAKEN").unwrap();
+    let err = batch_rename(&[(c.clone(), "taken.txt".to_string())]).unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::Exists, "{err}");
+    assert!(c.exists());
+    assert_eq!(fs::read(dir.join("taken.txt")).unwrap(), b"TAKEN");
+
+    // Duplicate targets are rejected up front.
+    let d = dir.join("d.txt");
+    fs::write(&d, b"DDD").unwrap();
+    let err = batch_rename(&[
+        (c.clone(), "same.txt".to_string()),
+        (d.clone(), "same.txt".to_string()),
+    ])
+    .unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::Invalid, "{err}");
+    assert!(c.exists() && d.exists());
+    assert!(!dir.join("same.txt").exists());
+
+    // Invalid names and unchanged entries.
+    let err = batch_rename(&[(c.clone(), "bad/name".to_string())]).unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::Invalid);
+    assert!(c.exists());
+    assert!(
+        batch_rename(&[(c.clone(), "c.txt".to_string())])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fs::read(&c).unwrap(), b"CCC");
+    assert_no_temp_entries(&dir);
 }

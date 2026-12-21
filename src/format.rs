@@ -92,6 +92,16 @@ pub fn format_mode(mode: u32, is_dir: bool, is_symlink: bool) -> String {
     out
 }
 
+/// Size of a file, tolerating backends that omit `standard::size` (e.g. some
+/// WebDAV/archive entries) without triggering GLib criticals.
+pub fn file_size(info: &gio::FileInfo) -> u64 {
+    if info.has_attribute("standard::size") {
+        info.size().max(0) as u64
+    } else {
+        0
+    }
+}
+
 pub fn home_dir() -> PathBuf {
     glib::home_dir()
 }
@@ -139,6 +149,15 @@ fn scheme_display_name(uri: &str, scheme: &str) -> String {
 
 /// Short name for a location (tab title, window subtitle).
 pub fn display_name_for_file(file: &gio::File) -> String {
+    let uri = file.uri();
+    if uri.starts_with("archive://")
+        && let Some(location) = crate::archive::parse_archive_uri(uri.as_str())
+    {
+        if let Some((label, _)) = location.segments.last() {
+            return label.clone();
+        }
+        return location.archive_name;
+    }
     let home = home_dir();
     if let Some(path) = file.path() {
         if path == home {
@@ -153,7 +172,7 @@ pub fn display_name_for_file(file: &gio::File) -> String {
         return path.display().to_string();
     }
     let scheme = file.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
-    scheme_display_name(file.uri().as_str(), &scheme)
+    scheme_display_name(uri.as_str(), &scheme)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +184,18 @@ pub struct Crumb {
 /// Breadcrumb trail for a location. Local folders show Home or / then each
 /// component; other schemes show a single crumb.
 pub fn breadcrumbs_for_file(file: &gio::File) -> Vec<Crumb> {
+    if file.uri().as_str().starts_with("archive://")
+        && let Some(location) = crate::archive::parse_archive_uri(file.uri().as_str())
+    {
+        let mut crumbs = vec![Crumb {
+            label: location.archive_name,
+            uri: location.root_uri,
+        }];
+        for (label, uri) in location.segments {
+            crumbs.push(Crumb { label, uri });
+        }
+        return crumbs;
+    }
     let home = home_dir();
     if let Some(path) = file.path() {
         let mut crumbs = Vec::new();

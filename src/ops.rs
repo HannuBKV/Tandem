@@ -680,6 +680,91 @@ pub fn validate_name(name: &str) -> Result<(), OpError> {
     Ok(())
 }
 
+/// Rename several entries in place using two phases (all sources move to
+/// hidden temp names first, then to their final names) so swaps and cycles
+/// work. Names and collisions are validated before anything is touched; on a
+/// failure the already-staged entries are restored.
+pub fn batch_rename(plan: &[(PathBuf, String)]) -> Result<Vec<PathBuf>, OpError> {
+    if plan.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sources: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(PathBuf, String)> = std::collections::HashSet::new();
+    for (src, name) in plan {
+        validate_name(name)?;
+        let Some(parent) = src.parent() else {
+            return Err(OpError::invalid("Invalid path"));
+        };
+        if src.file_name() == Some(OsStr::new(name)) {
+            continue;
+        }
+        if !seen.insert((parent.to_path_buf(), name.clone())) {
+            return Err(OpError::invalid(format!(
+                "Several files would be named “{name}”"
+            )));
+        }
+        sources.insert(src.clone());
+    }
+    for (src, name) in plan {
+        if src.file_name() == Some(OsStr::new(name)) {
+            continue;
+        }
+        let Some(parent) = src.parent() else {
+            return Err(OpError::invalid("Invalid path"));
+        };
+        let dest = parent.join(name);
+        if fs::symlink_metadata(&dest).is_ok() && !sources.contains(&dest) {
+            return Err(OpError::exists(&dest));
+        }
+    }
+
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut counter: u64 = 0;
+    for (src, name) in plan {
+        if src.file_name() == Some(OsStr::new(name)) {
+            continue;
+        }
+        let Some(parent) = src.parent() else {
+            return Err(OpError::invalid("Invalid path"));
+        };
+        let dest = parent.join(name);
+        let tmp = loop {
+            counter += 1;
+            let candidate = parent.join(format!(".tandem-rename-{}-{counter}", std::process::id()));
+            if fs::symlink_metadata(&candidate).is_err() {
+                break candidate;
+            }
+        };
+        if let Err(err) = fs::rename(src, &tmp) {
+            for (old_src, old_tmp, _) in staged.iter().rev() {
+                let _ = fs::rename(old_tmp, old_src);
+            }
+            return Err(OpError::io_at(src, &err));
+        }
+        staged.push((src.clone(), tmp, dest));
+    }
+
+    let mut results: Vec<PathBuf> = Vec::with_capacity(staged.len());
+    for idx in 0..staged.len() {
+        let (src, tmp, dest) = &staged[idx];
+        match fs::rename(tmp, dest) {
+            Ok(()) => results.push(dest.clone()),
+            Err(err) => {
+                for (s, t, d) in staged[..idx].iter().rev() {
+                    let _ = fs::rename(d, t);
+                    let _ = fs::rename(t, s);
+                }
+                let _ = fs::rename(tmp, src);
+                for (s, t, _) in staged[idx + 1..].iter().rev() {
+                    let _ = fs::rename(t, s);
+                }
+                return Err(OpError::io_at(dest, &err));
+            }
+        }
+    }
+    Ok(results)
+}
+
 /// Rename `src` to `new_name` within its own folder.
 /// With `replace == false` an existing target is reported as `Exists`.
 pub fn rename_path(src: &Path, new_name: &str, replace: bool) -> Result<PathBuf, OpError> {

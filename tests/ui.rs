@@ -292,5 +292,253 @@ fn v01_acceptance_scenarios_with_ui() {
     );
     assert_eq!(r1.item_names(), vec!["a.txt", "b.txt"]);
 
+    // ---------------------------------------------------------------- 4 ----
+    // Linked tabs mirror relative navigation; leaving the root unlinks.
+    let left_root = tmp.path().join("linked-left");
+    let right_root = tmp.path().join("linked-right");
+    touch_dir(&left_root.join("Textures"), &["rock.png"]);
+    touch_dir(&right_root.join("Textures"), &["rock.png"]);
+    touch_dir(&left_root, &["notes.txt"]);
+    touch_dir(&right_root, &["notes.txt"]);
+
+    let ws3 = WindowState::new(&app);
+    ws3.set_active_pane(0);
+    let lb0 = ws3.pane(0).active_browser().unwrap();
+    let lb1 = ws3.pane(1).active_browser().unwrap();
+    lb0.navigate_file(gio::File::for_path(&left_root), true);
+    lb1.navigate_file(gio::File::for_path(&right_root), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && !lb1.is_loading() && lb0.item_count() >= 2 && lb1.item_count() >= 2
+    }));
+    ws3.set_tab_link(true);
+    assert!(ws3.active_tab_linked(), "link should be active");
+
+    lb0.navigate_file(gio::File::for_path(left_root.join("Textures")), true);
+    let expected_left = gio::File::for_path(left_root.join("Textures"))
+        .uri()
+        .to_string();
+    let expected_right = gio::File::for_path(right_root.join("Textures"))
+        .uri()
+        .to_string();
+    assert!(
+        pump_until(Duration::from_secs(5), || {
+            lb1.uri() == expected_right && !lb1.is_loading() && lb1.item_count() == 1
+        }),
+        "linked tab should follow relative path; right uri = {}",
+        lb1.uri()
+    );
+    assert_eq!(lb0.uri(), expected_left);
+
+    // ---------------------------------------------------------------- 5 ----
+    // Saved workspaces restore tabs, locations and active pane.
+    ws3.set_active_pane(0);
+    ws3.save_workspace_named("linked layout");
+    assert!(ws3.workspace_names().iter().any(|n| n == "linked layout"));
+    assert!(
+        session::load_workspaces_from(&tandem_dir).contains_key("linked layout"),
+        "workspace should be persisted to workspaces.json"
+    );
+
+    // Navigating outside the linked root breaks the link and leaves the
+    // partner tab where it was.
+    let outside = tmp.path().join("outside");
+    touch_dir(&outside, &["outside.txt"]);
+    lb0.navigate_file(gio::File::for_path(&outside), true);
+    assert!(
+        pump_until(Duration::from_secs(5), || !ws3.active_tab_linked()),
+        "leaving the linked root should unlink"
+    );
+    assert_eq!(lb1.uri(), expected_right, "partner stays after unlink");
+
+    // Mutate the window, then restore the saved workspace.
+    ws3.pane(1).new_tab_home();
+    ws3.set_active_pane(1);
+    assert_eq!(ws3.pane(1).tab_count(), 2);
+    ws3.apply_workspace_named("linked layout");
+    // Applying a workspace replaces the tabs (and their browser widgets).
+    let lb0 = ws3.pane(0).active_browser().unwrap();
+    let lb1 = ws3.pane(1).active_browser().unwrap();
+    assert!(
+        pump_until(Duration::from_secs(10), || {
+            lb0.uri() == expected_left
+                && lb1.uri() == expected_right
+                && !lb0.is_loading()
+                && !lb1.is_loading()
+        }),
+        "workspace should restore pane locations (left={}, right={})",
+        lb0.uri(),
+        lb1.uri()
+    );
+    assert_eq!(ws3.active_pane.get(), 0);
+    assert_eq!(ws3.pane(0).tab_count(), 1);
+    assert_eq!(ws3.pane(1).tab_count(), 1);
+
+    // ---------------------------------------------------------------- 6 ----
+    // Archive browsing through the GVFS archive backend.
+    if Path::new("/usr/libexec/gvfsd-archive").exists()
+        && std::process::Command::new("zip").arg("-v").output().is_ok()
+    {
+        let zsrc = tmp.path().join("zip-src");
+        touch_dir(&zsrc.join("sub"), &["hello.txt"]);
+        touch_dir(&zsrc, &["README.md"]);
+        let zip_path = tmp.path().join("bundle.zip");
+        let status = std::process::Command::new("zip")
+            .arg("-qr")
+            .arg(&zip_path)
+            .arg(".")
+            .current_dir(&zsrc)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let holder = tmp.path().join("zip-holder");
+        touch_dir(&holder, &["other.txt"]);
+        ws3.set_active_pane(0);
+        lb0.navigate_file(gio::File::for_path(&holder), true);
+        assert!(pump_until(Duration::from_secs(10), || {
+            !lb0.is_loading() && lb0.item_count() == 1
+        }));
+        lb0.open_archive(gio::File::for_path(&zip_path));
+        assert!(
+            pump_until(Duration::from_secs(20), || {
+                lb0.uri().starts_with("archive://") && !lb0.is_loading() && lb0.item_count() == 2
+            }),
+            "archive browse failed: uri={} err={:?}",
+            lb0.uri(),
+            lb0.error_text()
+        );
+        let names = lb0.item_names();
+        assert!(names.contains(&"README.md".to_string()), "{names:?}");
+        assert!(names.contains(&"sub".to_string()), "{names:?}");
+        let sub_pos = names.iter().position(|n| n == "sub").unwrap() as u32;
+        lb0.activate_pos(sub_pos);
+        assert!(
+            pump_until(Duration::from_secs(10), || {
+                !lb0.is_loading() && lb0.item_count() == 1
+            }),
+            "inner archive folder should load"
+        );
+        assert_eq!(lb0.item_names(), vec!["hello.txt".to_string()]);
+        let crumbs = lb0.crumbs();
+        assert_eq!(crumbs.first().map(|c| c.label.as_str()), Some("bundle.zip"));
+        assert_eq!(crumbs.last().map(|c| c.label.as_str()), Some("sub"));
+    } else {
+        eprintln!("skipping archive scenario: gvfsd-archive or zip missing");
+    }
+
+    // ---------------------------------------------------------------- 7 ----
+    // PDF and video previews (external helpers: pdftocairo, GStreamer).
+    let have_pdf = std::process::Command::new("pdftocairo")
+        .arg("-v")
+        .output()
+        .is_ok();
+    let have_video = std::process::Command::new("gst-launch-1.0")
+        .arg("--version")
+        .output()
+        .is_ok()
+        && std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok();
+    if have_pdf || have_video {
+        let media = tmp.path().join("media");
+        fs::create_dir_all(&media).unwrap();
+        if have_pdf {
+            write_minimal_pdf(&media.join("sample.pdf"), "Tandem PDF preview");
+        }
+        if have_video {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=320x180:rate=10",
+                    "-t",
+                    "1",
+                    "-c:v",
+                    "libvpx",
+                    "-b:v",
+                    "300k",
+                ])
+                .arg(media.join("clip.webm"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "ffmpeg test clip generation failed");
+        }
+        ws3.set_active_pane(0);
+        lb0.navigate_file(gio::File::for_path(&media), true);
+        let expected_items = (have_pdf as u32) + (have_video as u32);
+        assert!(pump_until(Duration::from_secs(10), || {
+            !lb0.is_loading() && lb0.item_count() == expected_items
+        }));
+        lb0.set_preview_visible(true);
+        if have_pdf {
+            let names = lb0.item_names();
+            let pos = names.iter().position(|n| n == "sample.pdf").unwrap() as u32;
+            lb0.select_pos_for_test(pos);
+            assert!(
+                pump_until(Duration::from_secs(20), || {
+                    lb0.preview.current_page().as_deref() == Some("image")
+                        && lb0.preview.image_caption().contains("PDF")
+                }),
+                "PDF preview failed: page={:?} caption={:?}",
+                lb0.preview.current_page(),
+                lb0.preview.image_caption()
+            );
+        }
+        if have_video {
+            let names = lb0.item_names();
+            let pos = names.iter().position(|n| n == "clip.webm").unwrap() as u32;
+            lb0.select_pos_for_test(pos);
+            assert!(
+                pump_until(Duration::from_secs(25), || {
+                    lb0.preview.current_page().as_deref() == Some("image")
+                        && lb0.preview.image_caption().contains("Video")
+                }),
+                "video preview failed: page={:?} caption={:?}",
+                lb0.preview.current_page(),
+                lb0.preview.image_caption()
+            );
+        }
+        lb0.set_preview_visible(false);
+    } else {
+        eprintln!("skipping PDF/video preview scenario: helpers missing");
+    }
+
     let _ = std::any::type_name::<gtk::Widget>();
+}
+
+/// Write a minimal valid one-page PDF with a single text line.
+fn write_minimal_pdf(path: &Path, text: &str) {
+    let content = format!("BT /F1 24 Tf 40 90 Td ({text}) Tj ET\n");
+    let objects: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out: Vec<u8> = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    fs::write(path, out).unwrap();
 }

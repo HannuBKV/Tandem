@@ -11,12 +11,16 @@ use gtk::glib;
 use gtk4 as gtk;
 use libadwaita::prelude::*;
 
+use crate::batch::{self, BatchRule, PlanIssue};
 use crate::browser::Browser;
 use crate::dialogs;
 use crate::filter::SortKey;
+use crate::format;
+use crate::links::linked_target;
 use crate::ops::{self, OpErrorKind};
 use crate::pane::{Pane, TabWidget};
-use crate::session::{self, Session, Settings, ViewMode};
+use crate::quickjump::{QuickItem, QuickSwitcher};
+use crate::session::{self, Session, Settings, ViewMode, Workspace};
 use crate::sidebar::Sidebar;
 use crate::transfer::{OpKind, TransferManager};
 
@@ -37,6 +41,19 @@ pub struct WindowState {
     title_widget: libadwaita::WindowTitle,
     /// Split position remembered while the window is in single-pane mode.
     tandem_split: Cell<Option<i32>>,
+    pub quickjump: OnceCell<QuickSwitcher>,
+    workspaces: RefCell<session::WorkspaceMap>,
+    linked_tabs: RefCell<Option<LinkedTabs>>,
+    link_sync_guard: Cell<bool>,
+    recent_dirs: RefCell<Vec<PathBuf>>,
+}
+
+#[derive(Clone)]
+struct LinkedTabs {
+    a: std::rc::Weak<TabWidget>,
+    b: std::rc::Weak<TabWidget>,
+    root_a: PathBuf,
+    root_b: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +142,11 @@ impl WindowState {
             folder_btn: folder_btn.clone(),
             title_widget: title_widget.clone(),
             tandem_split: Cell::new(initial_session.pane_position),
+            quickjump: OnceCell::new(),
+            workspaces: RefCell::new(session::load_workspaces()),
+            linked_tabs: RefCell::new(None),
+            link_sync_guard: Cell::new(false),
+            recent_dirs: RefCell::new(Vec::new()),
         });
 
         // Sidebar.
@@ -150,6 +172,7 @@ impl WindowState {
         toast_overlay.set_child(Some(&toolbar));
         window.set_content(Some(&toast_overlay));
 
+        let _ = ws.quickjump.set(QuickSwitcher::new(&ws.toolbar));
         ws.register_actions(show_hidden, sidebar_visible);
         ws.install_key_controller();
 
@@ -354,7 +377,8 @@ impl WindowState {
         let tandem = self.settings.borrow().tandem;
         self.set_enabled("new-folder", local_dir);
         self.folder_btn.set_sensitive(local_dir);
-        self.set_enabled("rename", local_dir && selection == 1);
+        self.set_enabled("rename", local_dir && selection >= 1);
+        self.set_enabled("batch-rename", local_dir && selection >= 2);
         self.set_enabled("trash", local_dir && selection >= 1);
         self.set_enabled(
             "copy-other",
@@ -373,6 +397,21 @@ impl WindowState {
         self.set_enabled("bookmark-remove", self.is_bookmarked(&current_uri));
         self.set_enabled("close-tab", pane.tab_count() > 1);
         self.set_enabled("pin-tab", tab.is_some());
+        self.set_enabled("search-contents", local_dir);
+        self.set_enabled("reload", browser.is_some());
+        self.set_enabled("jump-folder", browser.is_some());
+        self.set_enabled("command-palette", true);
+        self.set_enabled("connect-server", true);
+        let tab_is_local = |t: &Option<Rc<TabWidget>>| -> bool {
+            t.as_ref()
+                .map(|t| t.browser.local_path().is_some())
+                .unwrap_or(false)
+        };
+        let link_enabled = tandem && tab_is_local(&tab) && tab_is_local(&other.active_tab());
+        self.set_enabled("link-tabs", link_enabled);
+        self.set_bool_state("link-tabs", self.active_tab_linked());
+        self.set_enabled("save-workspace", true);
+        self.set_enabled("open-workspace", !self.workspaces.borrow().is_empty());
 
         let settings = self.settings.borrow();
         self.set_bool_state("toggle-hidden", settings.show_hidden);
@@ -489,6 +528,22 @@ impl WindowState {
         simple_action!("quit", |ws| {
             ws.window.close();
         });
+        simple_action!("jump-folder", WindowState::open_jump_folder);
+        simple_action!("command-palette", WindowState::open_command_palette);
+        simple_action!("search-contents", |ws| {
+            if let Some(b) = ws.active_browser() {
+                b.enter_content_search();
+            }
+        });
+        simple_action!("reload", |ws| {
+            if let Some(b) = ws.active_browser() {
+                b.reload_or_remount();
+            }
+        });
+        simple_action!("connect-server", WindowState::connect_server_dialog);
+        simple_action!("batch-rename", WindowState::batch_rename_dialog);
+        simple_action!("save-workspace", WindowState::save_workspace_dialog);
+        simple_action!("open-workspace", WindowState::open_workspace_chooser);
 
         // Stateful boolean toggles handled via change-state.
         {
@@ -632,6 +687,17 @@ impl WindowState {
                     b.set_folders_first(new_value);
                     b.focus_view();
                 }
+                ws.update_actions();
+            });
+            self.window.add_action(&action);
+        }
+        {
+            let action = gio::SimpleAction::new_stateful("link-tabs", None, &false.to_variant());
+            let ws = self.clone();
+            action.connect_change_state(move |action, value| {
+                let new_value = value.and_then(|v| v.get::<bool>()).unwrap_or(false);
+                action.set_state(&new_value.to_variant());
+                ws.set_tab_link(new_value);
                 ws.update_actions();
             });
             self.window.add_action(&action);
@@ -949,7 +1015,11 @@ impl WindowState {
             return;
         }
         let infos = browser.selected_infos();
-        if infos.len() != 1 {
+        if infos.is_empty() {
+            return;
+        }
+        if infos.len() > 1 {
+            self.batch_rename_dialog();
             return;
         }
         let info = &infos[0];
@@ -1002,6 +1072,1015 @@ impl WindowState {
                 }
             },
         );
+    }
+
+    fn batch_rename_dialog(self: &Rc<Self>) {
+        let Some(browser) = self.active_browser() else {
+            return;
+        };
+        let Some(dir) = browser.local_path() else {
+            self.toast("Batch rename works in local folders only");
+            return;
+        };
+        let sources: Vec<PathBuf> = browser
+            .selected_infos()
+            .iter()
+            .filter_map(|info| browser.file_for_info(info).and_then(|f| f.path()))
+            .collect();
+        if sources.len() < 2 {
+            self.rename_dialog();
+            return;
+        }
+        let count = sources.len();
+        let folder_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_margin_top(4);
+        let mode = gtk::DropDown::from_strings(&["Name Pattern", "Find and Replace"]);
+        mode.set_selected(0);
+        content.append(&mode);
+
+        let pattern_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let pattern_entry = gtk::Entry::new();
+        pattern_entry.set_text("{name}");
+        pattern_entry.set_placeholder_text(Some("{name}_{n}"));
+        let pattern_hint = gtk::Label::new(Some(
+            "Tokens: {name} original name without extension · {ext} extension · {n} counter. The extension is kept automatically unless {ext} is used.",
+        ));
+        pattern_hint.set_wrap(true);
+        pattern_hint.set_xalign(0.0);
+        pattern_hint.add_css_class("dim-label");
+        pattern_hint.add_css_class("caption");
+        pattern_box.append(&pattern_entry);
+        pattern_box.append(&pattern_hint);
+        content.append(&pattern_box);
+
+        let replace_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        replace_box.set_visible(false);
+        let find_entry = gtk::Entry::new();
+        find_entry.set_placeholder_text(Some("Find (in the name; extension untouched)"));
+        let replace_entry = gtk::Entry::new();
+        replace_entry.set_placeholder_text(Some("Replace with"));
+        replace_box.append(&find_entry);
+        replace_box.append(&replace_entry);
+        content.append(&replace_box);
+
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("batch-preview");
+        let scrolled = gtk::ScrolledWindow::new();
+        scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scrolled.set_min_content_height(170);
+        scrolled.set_max_content_height(240);
+        scrolled.set_propagate_natural_height(true);
+        scrolled.set_child(Some(&list));
+        scrolled.add_css_class("batch-preview-frame");
+        content.append(&scrolled);
+
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.0);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        status.add_css_class("dim-label");
+        content.append(&status);
+
+        let dialog = libadwaita::AlertDialog::builder()
+            .heading("Batch Rename")
+            .body(format!(
+                "Rename {count} selected items in “{folder_name}”. The list below updates before anything is changed."
+            ))
+            .extra_child(&content)
+            .prefer_wide_layout(true)
+            .build();
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("rename", "_Rename");
+        dialog.set_response_appearance("rename", libadwaita::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("rename"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_enabled("rename", false);
+
+        let update: Rc<dyn Fn()> = {
+            let sources = sources.clone();
+            let dir = dir.clone();
+            let dialog = dialog.clone();
+            let pattern_entry = pattern_entry.clone();
+            let find_entry = find_entry.clone();
+            let replace_entry = replace_entry.clone();
+            let mode = mode.clone();
+            let list = list.clone();
+            let status = status.clone();
+            Rc::new(move || {
+                let rule = if mode.selected() == 0 {
+                    BatchRule::Pattern {
+                        pattern: pattern_entry.text().to_string(),
+                    }
+                } else {
+                    BatchRule::Replace {
+                        find: find_entry.text().to_string(),
+                        replace: replace_entry.text().to_string(),
+                    }
+                };
+                let dir_for_exists = dir.clone();
+                let items = batch::plan(&rule, &sources, move |name| {
+                    dir_for_exists.join(name).symlink_metadata().is_ok()
+                });
+                while let Some(child) = list.first_child() {
+                    list.remove(&child);
+                }
+                for (i, item) in items.iter().enumerate() {
+                    if i >= 200 {
+                        break;
+                    }
+                    let row = gtk::ListBoxRow::new();
+                    row.set_activatable(false);
+                    row.set_selectable(false);
+                    let boxh = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    boxh.set_margin_top(3);
+                    boxh.set_margin_bottom(3);
+                    boxh.set_margin_start(8);
+                    boxh.set_margin_end(8);
+                    let old = gtk::Label::new(Some(&item.old_name));
+                    old.set_xalign(0.0);
+                    old.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    old.set_hexpand(true);
+                    let arrow = gtk::Label::new(Some("→"));
+                    arrow.add_css_class("dim-label");
+                    let new = gtk::Label::new(Some(&item.new_name));
+                    new.set_xalign(0.0);
+                    new.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    new.set_hexpand(true);
+                    match item.issue {
+                        Some(PlanIssue::Unchanged) => {
+                            old.add_css_class("dim-label");
+                            new.add_css_class("dim-label");
+                        }
+                        Some(PlanIssue::InvalidName)
+                        | Some(PlanIssue::Duplicate)
+                        | Some(PlanIssue::Collision) => {
+                            new.add_css_class("error");
+                        }
+                        None => {}
+                    }
+                    boxh.append(&old);
+                    boxh.append(&arrow);
+                    boxh.append(&new);
+                    if let Some(issue) = item.issue {
+                        let tag = match issue {
+                            PlanIssue::Unchanged => "unchanged",
+                            PlanIssue::InvalidName => "invalid name",
+                            PlanIssue::Duplicate => "duplicate",
+                            PlanIssue::Collision => "already exists",
+                        };
+                        let label = gtk::Label::new(Some(tag));
+                        label.add_css_class("caption");
+                        if issue == PlanIssue::Unchanged {
+                            label.add_css_class("dim-label");
+                        } else {
+                            label.add_css_class("error");
+                        }
+                        boxh.append(&label);
+                    }
+                    row.set_child(Some(&boxh));
+                    list.append(&row);
+                }
+                let all_errors = items.iter().filter(|i| i.has_error()).count();
+                let changes = items.iter().filter(|i| i.issue.is_none()).count();
+                let label = if all_errors > 0 {
+                    format!(
+                        "{all_errors} conflict{} need attention — rename disabled",
+                        if all_errors == 1 { "" } else { "s" }
+                    )
+                } else if changes == 0 {
+                    "Nothing to rename yet".to_string()
+                } else {
+                    format!(
+                        "{changes} file{} will be renamed",
+                        if changes == 1 { "" } else { "s" }
+                    )
+                };
+                status.set_text(&label);
+                if all_errors > 0 {
+                    status.add_css_class("error");
+                } else {
+                    status.remove_css_class("error");
+                }
+                dialog.set_response_enabled("rename", all_errors == 0 && changes > 0);
+                dialog.set_response_label(
+                    "rename",
+                    &format!(
+                        "_Rename {} File{}",
+                        changes,
+                        if changes == 1 { "" } else { "s" }
+                    ),
+                );
+            })
+        };
+
+        {
+            let update = update.clone();
+            let pattern_box = pattern_box.clone();
+            let replace_box = replace_box.clone();
+            mode.connect_selected_notify(move |mode| {
+                let is_pattern = mode.selected() == 0;
+                pattern_box.set_visible(is_pattern);
+                replace_box.set_visible(!is_pattern);
+                update();
+            });
+        }
+        for entry in [&pattern_entry, &find_entry, &replace_entry] {
+            let update = update.clone();
+            entry.connect_changed(move |_| update());
+        }
+
+        {
+            let ws = self.clone();
+            let browser = browser.clone();
+            let dir = dir.clone();
+            let sources = sources.clone();
+            let mode = mode.clone();
+            let pattern_entry = pattern_entry.clone();
+            let find_entry = find_entry.clone();
+            let replace_entry = replace_entry.clone();
+            dialog.choose(
+                Some(&self.window),
+                None::<&gio::Cancellable>,
+                move |response| {
+                    if response.as_str() != "rename" {
+                        return;
+                    }
+                    let rule = if mode.selected() == 0 {
+                        BatchRule::Pattern {
+                            pattern: pattern_entry.text().to_string(),
+                        }
+                    } else {
+                        BatchRule::Replace {
+                            find: find_entry.text().to_string(),
+                            replace: replace_entry.text().to_string(),
+                        }
+                    };
+                    let dir_for_exists = dir.clone();
+                    let items = batch::plan(&rule, &sources, |name| {
+                        dir_for_exists.join(name).symlink_metadata().is_ok()
+                    });
+                    if batch::has_errors(&items) {
+                        return;
+                    }
+                    let changes = batch::changes(&items);
+                    if changes.is_empty() {
+                        return;
+                    }
+                    let n = changes.len();
+                    match ops::batch_rename(&changes) {
+                        Ok(paths) => {
+                            ws.toast(&format!(
+                                "Renamed {n} file{}",
+                                if n == 1 { "" } else { "s" }
+                            ));
+                            if let Some(first) = paths.first() {
+                                browser.reveal_path(first);
+                            }
+                        }
+                        Err(err) => ws.error_dialog("Couldn't Batch Rename", &err.message),
+                    }
+                },
+            );
+        }
+        update();
+    }
+
+    pub fn quickjump_is_open(&self) -> bool {
+        self.quickjump.get().map(|q| q.is_open()).unwrap_or(false)
+    }
+
+    pub fn open_jump_folder(self: &Rc<Self>) {
+        let Some(q) = self.quickjump.get().cloned() else {
+            return;
+        };
+        // (path, subtitle, extra keywords)
+        let mut entries: Vec<(PathBuf, String, &'static str)> = Vec::new();
+        for dir in self.recent_dirs.borrow().iter() {
+            entries.push((
+                dir.clone(),
+                format!("Recent · {}", format::shorten_home(dir)),
+                "recent visited",
+            ));
+        }
+        for bookmark in self.settings.borrow().bookmarks.iter() {
+            if let Some(path) = gio::File::for_uri(bookmark).path() {
+                entries.push((
+                    path.clone(),
+                    format!("Bookmark · {}", format::shorten_home(&path)),
+                    "bookmark favorite",
+                ));
+            }
+        }
+        for (label, udir) in [
+            ("Home", None),
+            ("Documents", Some(glib::UserDirectory::Documents)),
+            ("Downloads", Some(glib::UserDirectory::Downloads)),
+            ("Pictures", Some(glib::UserDirectory::Pictures)),
+            ("Music", Some(glib::UserDirectory::Music)),
+            ("Videos", Some(glib::UserDirectory::Videos)),
+            ("Desktop", Some(glib::UserDirectory::Desktop)),
+        ] {
+            let dir = match udir {
+                Some(u) => glib::user_special_dir(u),
+                None => Some(glib::home_dir()),
+            };
+            if let Some(dir) = dir
+                && dir.is_dir()
+            {
+                entries.push((dir, format!("Place · {label}"), "place home folder"));
+            }
+        }
+        if let Some(current) = self.active_browser().and_then(|b| b.local_path()) {
+            // Ancestors.
+            let mut parent = current.parent().map(|p| p.to_path_buf());
+            let mut guard = 0;
+            while let Some(dir) = parent {
+                entries.push((
+                    dir.clone(),
+                    "Parent folder".to_string(),
+                    "parent up ancestor",
+                ));
+                if dir == glib::home_dir() || dir.parent().is_none() || guard > 20 {
+                    break;
+                }
+                parent = dir.parent().map(|p| p.to_path_buf());
+                guard += 1;
+            }
+            // Immediate subfolders.
+            if let Ok(read) = std::fs::read_dir(&current) {
+                let mut subs: Vec<PathBuf> = read
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subs.sort();
+                let remaining = 250usize.saturating_sub(entries.len());
+                for dir in subs.into_iter().take(remaining) {
+                    entries.push((
+                        dir,
+                        format!("Subfolder of {}", format::shorten_home(&current)),
+                        "subfolder child",
+                    ));
+                }
+            }
+        }
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut items: Vec<QuickItem> = Vec::new();
+        for (dir, subtitle, keywords) in entries {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let title = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/".to_string());
+            let icon = if dir == glib::home_dir() {
+                "user-home-symbolic"
+            } else {
+                "folder-symbolic"
+            };
+            let ws = self.clone();
+            let uri = gio::File::for_path(&dir).uri().to_string();
+            items.push(QuickItem {
+                title,
+                subtitle,
+                icon: icon.to_string(),
+                keywords: format!("{keywords} folder dir"),
+                action: Rc::new(move || ws.navigate_active_uri(&uri)),
+            });
+        }
+        q.open(items, "Jump to folder — type a name or path…");
+    }
+
+    pub fn open_command_palette(self: &Rc<Self>) {
+        let Some(q) = self.quickjump.get().cloned() else {
+            return;
+        };
+        let mut items: Vec<QuickItem> = Vec::new();
+        macro_rules! push_cmd {
+            ($title:expr, $sub:expr, $icon:expr, $kw:expr, |$w:ident| $body:expr) => {{
+                let $w = self.clone();
+                items.push(QuickItem {
+                    title: $title.to_string(),
+                    subtitle: $sub.to_string(),
+                    icon: $icon.to_string(),
+                    keywords: $kw.to_string(),
+                    action: Rc::new(move || $body),
+                });
+            }};
+        }
+        push_cmd!(
+            "New Tab",
+            "Open a new tab in the active pane",
+            "tab-new-symbolic",
+            "tab create",
+            |w| w.active_pane().new_tab_home()
+        );
+        push_cmd!(
+            "New Folder…",
+            "Create a folder in the current folder",
+            "folder-new-symbolic",
+            "mkdir create",
+            |w| w.new_folder_dialog()
+        );
+        push_cmd!(
+            "Jump to Folder…",
+            "Quickly go to a known or nearby folder",
+            "folder-symbolic",
+            "goto location recent",
+            |w| w.open_jump_folder()
+        );
+        push_cmd!(
+            "Search File Contents…",
+            "Ripgrep search in the current folder",
+            "system-search-symbolic",
+            "ripgrep grep find text",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    b.enter_content_search();
+                }
+            }
+        );
+        push_cmd!(
+            "Rename…",
+            "Rename the selection (F2)",
+            "edit-rename-symbolic",
+            "rename",
+            |w| w.rename_dialog()
+        );
+        push_cmd!(
+            "Batch Rename…",
+            "Rename selected files with a live preview",
+            "edit-rename-symbolic",
+            "rename batch pattern replace",
+            |w| w.batch_rename_dialog()
+        );
+        push_cmd!(
+            "Move to Trash",
+            "Trash the selected items",
+            "user-trash-symbolic",
+            "delete trash",
+            |w| w.trash_selection()
+        );
+        push_cmd!(
+            "Copy to Other Pane",
+            "Copy selection to the opposite pane (F5)",
+            "edit-copy-symbolic",
+            "copy transfer",
+            |w| w.transfer_selection(OpKind::Copy)
+        );
+        push_cmd!(
+            "Move to Other Pane",
+            "Move selection to the opposite pane (F6)",
+            "go-jump-symbolic",
+            "move transfer",
+            |w| w.transfer_selection(OpKind::Move)
+        );
+        push_cmd!(
+            "Link / Unlink Tabs",
+            "Mirror relative navigation between pane tabs",
+            "link-symbolic",
+            "link tabs sync",
+            |w| w.toggle_tab_link()
+        );
+        push_cmd!(
+            "Toggle Hidden Files",
+            "Show or hide dotfiles (Ctrl+H)",
+            "view-reveal-symbolic",
+            "hidden dotfiles",
+            |w| {
+                let v = !w.settings.borrow().show_hidden;
+                w.set_show_hidden(v);
+            }
+        );
+        push_cmd!(
+            "Show / Hide Sidebar",
+            "Toggle the sidebar (F9)",
+            "sidebar-show-symbolic",
+            "sidebar places",
+            |w| {
+                let v = !w.settings.borrow().sidebar_visible;
+                w.set_sidebar_visible(v);
+            }
+        );
+        push_cmd!(
+            "Toggle Tandem Two-Pane Mode",
+            "Switch between two panes and one column (F8)",
+            "view-dual-symbolic",
+            "tandem panes single column",
+            |w| w.toggle_tandem()
+        );
+        push_cmd!(
+            "List View",
+            "Show files as a list (Ctrl+1)",
+            "view-list-symbolic",
+            "view list",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    b.set_view_mode(ViewMode::List);
+                    b.focus_view();
+                }
+            }
+        );
+        push_cmd!(
+            "Grid View",
+            "Show files as icons (Ctrl+2)",
+            "view-grid-symbolic",
+            "view grid icons",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    b.set_view_mode(ViewMode::Grid);
+                    b.focus_view();
+                }
+            }
+        );
+        for (key, label) in [
+            (SortKey::Name, "Sort by Name"),
+            (SortKey::Size, "Sort by Size"),
+            (SortKey::Modified, "Sort by Modified"),
+            (SortKey::Type, "Sort by Type"),
+        ] {
+            let w = self.clone();
+            items.push(QuickItem {
+                title: label.to_string(),
+                subtitle: "Change the sort order".to_string(),
+                icon: "view-sort-ascending-symbolic".to_string(),
+                keywords: "sort order".to_string(),
+                action: Rc::new(move || {
+                    if let Some(b) = w.active_browser() {
+                        b.set_sort_key(key);
+                        b.focus_view();
+                    }
+                }),
+            });
+        }
+        push_cmd!(
+            "Toggle Folders First",
+            "Keep folders at the top",
+            "view-sort-descending-symbolic",
+            "sort folders first",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    let v = !b.sort_spec().folders_first;
+                    b.set_folders_first(v);
+                    b.focus_view();
+                }
+            }
+        );
+        push_cmd!(
+            "Toggle Descending Sort",
+            "Reverse the sort direction",
+            "view-sort-descending-symbolic",
+            "sort reverse descending",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    let v = !b.sort_spec().ascending;
+                    b.set_sort_ascending(v);
+                    b.focus_view();
+                }
+            }
+        );
+        push_cmd!(
+            "Toggle Preview",
+            "Show or hide the preview panel (Space)",
+            "preview-symbolic",
+            "preview panel image",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    b.toggle_preview();
+                }
+            }
+        );
+        push_cmd!(
+            "Toggle Terminal",
+            "Show or hide the terminal (F4)",
+            "utilities-terminal-symbolic",
+            "terminal shell",
+            |w| w.active_pane().toggle_terminal()
+        );
+        push_cmd!(
+            "Bookmark This Folder",
+            "Add the current folder to the sidebar",
+            "bookmark-new-symbolic",
+            "bookmark favorite",
+            |w| w.add_bookmark_active()
+        );
+        push_cmd!(
+            "Remove Bookmark",
+            "Remove the current folder bookmark",
+            "user-bookmarks-symbolic",
+            "bookmark remove",
+            |w| w.remove_bookmark_active()
+        );
+        push_cmd!(
+            "Reload Folder",
+            "Reload or reconnect the current folder (Ctrl+R)",
+            "view-refresh-symbolic",
+            "refresh reload retry",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    b.reload_or_remount();
+                }
+            }
+        );
+        push_cmd!(
+            "Connect to Server…",
+            "Mount SFTP, SMB or WebDAV through GVFS",
+            "network-server-symbolic",
+            "remote sftp smb webdav dav mount server",
+            |w| w.connect_server_dialog()
+        );
+        push_cmd!(
+            "Save Workspace…",
+            "Remember the current tabs and split",
+            "document-save-symbolic",
+            "workspace save layout",
+            |w| w.save_workspace_dialog()
+        );
+        push_cmd!(
+            "Open Workspace…",
+            "Restore a saved workspace",
+            "folder-open-symbolic",
+            "workspace open restore layout",
+            |w| w.open_workspace_chooser()
+        );
+        let saved: Vec<String> = self.workspaces.borrow().keys().cloned().collect();
+        for name in saved {
+            let w = self.clone();
+            let name2 = name.clone();
+            let subtitle = self
+                .workspaces
+                .borrow()
+                .get(&name)
+                .map(|ws| self.workspace_summary(ws))
+                .unwrap_or_default();
+            items.push(QuickItem {
+                title: format!("Open Workspace: {name}"),
+                subtitle,
+                icon: "folder-symbolic".to_string(),
+                keywords: "workspace layout".to_string(),
+                action: Rc::new(move || w.apply_workspace_named(&name2)),
+            });
+        }
+        push_cmd!(
+            "Keyboard Shortcuts",
+            "Show all shortcuts",
+            "input-keyboard-symbolic",
+            "help shortcuts keys",
+            |w| dialogs::show_shortcuts(&w)
+        );
+        push_cmd!(
+            "About Tandem",
+            "About this app",
+            "help-about-symbolic",
+            "about version",
+            |w| dialogs::show_about(&w)
+        );
+        push_cmd!(
+            "Quit Tandem",
+            "Save the session and close",
+            "application-exit-symbolic",
+            "quit exit close",
+            |w| w.save_quit()
+        );
+        q.open(items, "Run a command…");
+    }
+
+    pub fn connect_server_dialog(self: &Rc<Self>) {
+        let ws = self.clone();
+        dialogs::text_entry_dialog(
+            self,
+            "Connect to Server",
+            "_Connect",
+            "sftp://",
+            false,
+            |text| {
+                let t = text.trim();
+                t.contains("://")
+                    && matches!(
+                        t.split("://").next().unwrap_or(""),
+                        "sftp" | "smb" | "dav" | "davs" | "ftp" | "afp" | "nfs"
+                    )
+            },
+            move |uri| {
+                ws.navigate_active_uri(uri.trim());
+            },
+        );
+    }
+
+    // ---- Workspaces -------------------------------------------------------
+
+    pub fn save_workspace_named(self: &Rc<Self>, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let session = self.build_session();
+        let workspace = Workspace {
+            panes: session.panes.clone(),
+            active_pane: session.active_pane,
+            pane_position: Some(self.paned.position()),
+        };
+        {
+            let mut map = self.workspaces.borrow_mut();
+            map.insert(name.to_string(), workspace);
+            if let Err(err) = session::save_workspaces(&map) {
+                self.toast(&format!("Couldn't save workspace: {err}"));
+                return;
+            }
+        }
+        self.toast(&format!("Saved workspace “{name}”"));
+        self.update_actions();
+    }
+
+    pub fn save_workspace_dialog(self: &Rc<Self>) {
+        let ws = self.clone();
+        dialogs::text_entry_dialog(
+            self,
+            "Save Workspace",
+            "_Save",
+            "Workspace",
+            false,
+            |name| {
+                let t = name.trim();
+                !t.is_empty() && t.len() <= 60 && !t.contains('/')
+            },
+            move |name| {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                if ws.workspaces.borrow().contains_key(&name) {
+                    let ws2 = ws.clone();
+                    let name2 = name.clone();
+                    dialogs::confirm_dialog(
+                        &ws,
+                        "Replace Workspace?",
+                        &format!(
+                            "A workspace named “{name}” already exists. Saving replaces its tabs and split."
+                        ),
+                        "_Replace",
+                        true,
+                        move || ws2.save_workspace_named(&name2),
+                    );
+                } else {
+                    ws.save_workspace_named(&name);
+                }
+            },
+        );
+    }
+
+    pub fn workspace_names(&self) -> Vec<String> {
+        self.workspaces.borrow().keys().cloned().collect()
+    }
+
+    pub fn workspace_summary(&self, workspace: &Workspace) -> String {
+        let mut names: Vec<String> = Vec::new();
+        let mut tabs_total = 0usize;
+        for pane in &workspace.panes {
+            tabs_total += pane.tabs.len();
+            let loc = pane
+                .tabs
+                .get(pane.active_tab.min(pane.tabs.len().saturating_sub(1)))
+                .map(|t| t.location.clone());
+            names.push(match loc {
+                Some(uri) => format::display_name_for_file(&gio::File::for_uri(&uri)),
+                None => "Home".to_string(),
+            });
+        }
+        format!(
+            "{}  ⇄  {} · {} tab{}",
+            names[0],
+            names[1],
+            tabs_total,
+            if tabs_total == 1 { "" } else { "s" }
+        )
+    }
+
+    pub fn apply_workspace_named(self: &Rc<Self>, name: &str) {
+        let Some(workspace) = self.workspaces.borrow().get(name).cloned() else {
+            self.toast(&format!("Workspace “{name}” not found"));
+            return;
+        };
+        if !self.settings.borrow().tandem {
+            self.set_tandem(true);
+        }
+        let pane0 = self.pane(0);
+        let pane1 = self.pane(1);
+        pane0.apply_tabs(&workspace.panes[0]);
+        pane1.apply_tabs(&workspace.panes[1]);
+        self.set_active_pane(workspace.active_pane.min(1));
+        if let Some(pos) = workspace.pane_position {
+            let weak = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                if let Some(ws) = weak.upgrade() {
+                    let width = ws.paned.width();
+                    if width > 0 && pos > 100 && pos < width - 100 {
+                        ws.paned.set_position(pos);
+                    }
+                }
+            });
+        }
+        if let Some(b) = self.active_browser() {
+            b.focus_view();
+        }
+        self.toast(&format!("Opened workspace “{name}”"));
+        self.update_actions();
+    }
+
+    pub fn open_workspace_chooser(self: &Rc<Self>) {
+        let Some(q) = self.quickjump.get().cloned() else {
+            return;
+        };
+        let entries: Vec<(String, Workspace)> = self
+            .workspaces
+            .borrow()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if entries.is_empty() {
+            self.toast("No saved workspaces yet — use Save Workspace first");
+            return;
+        }
+        let items: Vec<QuickItem> = entries
+            .into_iter()
+            .map(|(name, ws_data)| {
+                let ws = self.clone();
+                let name2 = name.clone();
+                QuickItem {
+                    subtitle: self.workspace_summary(&ws_data),
+                    title: name,
+                    icon: "folder-symbolic".to_string(),
+                    keywords: "workspace layout open restore".to_string(),
+                    action: Rc::new(move || ws.apply_workspace_named(&name2)),
+                }
+            })
+            .collect();
+        q.open(items, "Open workspace…");
+    }
+
+    // ---- Linked tabs ------------------------------------------------------
+
+    pub fn active_tab_linked(&self) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let Some(link) = self.linked_tabs.borrow().clone() else {
+            return false;
+        };
+        let is_tab = |w: &std::rc::Weak<TabWidget>| {
+            w.upgrade().map(|t| Rc::ptr_eq(&t, &tab)).unwrap_or(false)
+        };
+        is_tab(&link.a) || is_tab(&link.b)
+    }
+
+    pub fn set_tab_link(self: &Rc<Self>, on: bool) {
+        if !on {
+            self.unlink_tabs(None);
+            return;
+        }
+        if !self.settings.borrow().tandem {
+            self.toast("Linked tabs need two panes — turn Tandem on first");
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let other_pane = self.pane(1 - self.active_pane.get().min(1));
+        let Some(other) = other_pane.active_tab() else {
+            return;
+        };
+        if Rc::ptr_eq(&tab, &other) || self.active_tab_linked() {
+            return;
+        }
+        let (Some(root_a), Some(root_b)) = (tab.browser.local_path(), other.browser.local_path())
+        else {
+            self.toast("Linked tabs work with local folders only");
+            return;
+        };
+        self.unlink_tabs(None);
+        for page_tab in [&tab, &other] {
+            if let Some(page) = page_tab.page.borrow().as_ref() {
+                page.set_indicator_icon(Some(&gio::ThemedIcon::new("link-symbolic")));
+                page.set_indicator_tooltip("Linked with the other pane");
+            }
+        }
+        *self.linked_tabs.borrow_mut() = Some(LinkedTabs {
+            a: Rc::downgrade(&tab),
+            b: Rc::downgrade(&other),
+            root_a,
+            root_b,
+        });
+        self.toast(&format!(
+            "Linked “{}” ⟷ “{}” — navigation mirrors relative paths",
+            tab.browser.display_name(),
+            other.browser.display_name()
+        ));
+        self.update_actions();
+    }
+
+    pub fn toggle_tab_link(self: &Rc<Self>) {
+        self.set_tab_link(!self.active_tab_linked());
+    }
+
+    pub fn unlink_tabs(self: &Rc<Self>, reason: Option<&str>) {
+        let Some(link) = self.linked_tabs.borrow_mut().take() else {
+            return;
+        };
+        for weak in [link.a, link.b] {
+            if let Some(tab) = weak.upgrade()
+                && let Some(page) = tab.page.borrow().as_ref()
+            {
+                page.set_indicator_icon(None::<&gio::ThemedIcon>);
+                page.set_indicator_tooltip("");
+            }
+        }
+        if let Some(reason) = reason {
+            self.toast(reason);
+        }
+        self.update_actions();
+    }
+
+    pub fn tab_closing(self: &Rc<Self>, tab: &Rc<TabWidget>) {
+        let involves = {
+            let link = self.linked_tabs.borrow();
+            match link.as_ref() {
+                Some(link) => {
+                    let is_tab = |w: &std::rc::Weak<TabWidget>| {
+                        w.upgrade().map(|t| Rc::ptr_eq(&t, tab)).unwrap_or(false)
+                    };
+                    is_tab(&link.a) || is_tab(&link.b)
+                }
+                None => false,
+            }
+        };
+        if involves {
+            self.unlink_tabs(None);
+        }
+    }
+
+    pub fn record_recent(&self, file: &gio::File) {
+        if let Some(path) = file.path()
+            && path.is_dir()
+        {
+            let mut recent = self.recent_dirs.borrow_mut();
+            recent.retain(|p| p != &path);
+            recent.insert(0, path);
+            recent.truncate(30);
+        }
+    }
+
+    /// Called by a browser after navigating. Records recent folders and, when
+    /// the browser's tab is linked, mirrors the relative path in its partner.
+    pub fn on_browser_navigated(self: &Rc<Self>, browser: &Rc<Browser>, target: &gio::File) {
+        self.record_recent(target);
+        if self.link_sync_guard.get() {
+            return;
+        }
+        let Some(link) = self.linked_tabs.borrow().clone() else {
+            return;
+        };
+        let (Some(a), Some(b)) = (link.a.upgrade(), link.b.upgrade()) else {
+            self.unlink_tabs(None);
+            return;
+        };
+        let (this_root, other, other_root) = if Rc::ptr_eq(&a.browser, browser) {
+            (link.root_a.as_path(), b.clone(), link.root_b.as_path())
+        } else if Rc::ptr_eq(&b.browser, browser) {
+            (link.root_b.as_path(), a.clone(), link.root_a.as_path())
+        } else {
+            return;
+        };
+        let Some(target_path) = target.path() else {
+            self.unlink_tabs(Some("Tabs unlinked — the folder left local storage"));
+            return;
+        };
+        match linked_target(this_root, other_root, &target_path) {
+            Some(dest) => {
+                let dest_file = gio::File::for_path(&dest);
+                if other.browser.uri() != dest_file.uri().as_str() {
+                    if dest.is_dir() {
+                        self.link_sync_guard.set(true);
+                        other.browser.navigate_file(dest_file, false);
+                        self.link_sync_guard.set(false);
+                    } else {
+                        self.toast(&format!(
+                            "Linked folder not found: {}",
+                            format::shorten_home(&dest)
+                        ));
+                    }
+                }
+            }
+            None => {
+                self.unlink_tabs(Some("Tabs unlinked — navigation left the linked folder"));
+            }
+        }
     }
 
     fn trash_selection(self: &Rc<Self>) {
@@ -1157,6 +2236,26 @@ fn handle_key(
         FocusCtx::FileView => {
             if ctrl && !alt {
                 match lower {
+                    Some('l') if shift => {
+                        ws.open_jump_folder();
+                        return glib::Propagation::Stop;
+                    }
+                    Some('f') if shift => {
+                        if let Some(b) = ws.active_browser() {
+                            b.enter_content_search();
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    Some('p') if shift => {
+                        ws.open_command_palette();
+                        return glib::Propagation::Stop;
+                    }
+                    Some('r') => {
+                        if let Some(b) = ws.active_browser() {
+                            b.reload_or_remount();
+                        }
+                        return glib::Propagation::Stop;
+                    }
                     Some('l') => {
                         ws.active_pane().focus_location_entry();
                         return glib::Propagation::Stop;
@@ -1314,12 +2413,44 @@ fn handle_key(
             glib::Propagation::Proceed
         }
         FocusCtx::Other => {
+            if ws.quickjump_is_open() {
+                return glib::Propagation::Proceed;
+            }
+            if key == gdk::Key::Escape
+                && !ctrl
+                && !alt
+                && let Some(b) = ws.active_browser()
+                && b.search_active()
+            {
+                b.exit_search();
+                return glib::Propagation::Stop;
+            }
             if key == gdk::Key::F8 && !ctrl && !alt {
                 ws.toggle_tandem();
                 return glib::Propagation::Stop;
             }
             if ctrl && !alt {
                 match lower {
+                    Some('l') if shift => {
+                        ws.open_jump_folder();
+                        return glib::Propagation::Stop;
+                    }
+                    Some('f') if shift => {
+                        if let Some(b) = ws.active_browser() {
+                            b.enter_content_search();
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    Some('p') if shift => {
+                        ws.open_command_palette();
+                        return glib::Propagation::Stop;
+                    }
+                    Some('r') => {
+                        if let Some(b) = ws.active_browser() {
+                            b.reload_or_remount();
+                        }
+                        return glib::Propagation::Stop;
+                    }
                     Some('l') => {
                         ws.active_pane().focus_location_entry();
                         return glib::Propagation::Stop;

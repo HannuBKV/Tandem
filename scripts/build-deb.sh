@@ -46,7 +46,7 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
 Depends: libc6, libgtk-4-1, libadwaita-1-0, libvte-2.91-gtk4-0, libglib2.0-0t64, libgdk-pixbuf-2.0-0
-Recommends: gvfs-backends
+Recommends: gvfs-backends, ripgrep, poppler-utils, gstreamer1.0-tools
 Maintainer: Hannu <hannu@localhost>
 Description: dual-pane file manager for GNOME
  A native GTK4 and Libadwaita file manager with two independent panes,

@@ -1,6 +1,6 @@
 //! Shared sidebar: places, bookmarks and mounted volumes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -17,6 +17,7 @@ pub struct Sidebar {
     window: Rc<WindowState>,
     rows: RefCell<Vec<(String, gtk::ListBoxRow)>>,
     vm: gio::VolumeMonitor,
+    devices_expanded: Cell<bool>,
 }
 
 fn header_row(title: &str) -> gtk::ListBoxRow {
@@ -67,6 +68,7 @@ impl Sidebar {
             window,
             rows: RefCell::new(Vec::new()),
             vm: gio::VolumeMonitor::get(),
+            devices_expanded: Cell::new(true),
         });
         {
             let weak = Rc::downgrade(&sidebar);
@@ -196,7 +198,45 @@ impl Sidebar {
         self.list.append(&header_row(title));
     }
 
-    pub fn rebuild(&self) {
+    /// Section header with a disclosure arrow. Clicking it toggles the
+    /// section (used for Devices).
+    fn add_collapsible_header(&self, title: &str, expanded: bool, on_toggle: Rc<dyn Fn()>) {
+        let row = gtk::ListBoxRow::new();
+        row.set_activatable(false);
+        row.set_selectable(false);
+        let child = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        child.set_margin_start(10);
+        child.set_margin_end(8);
+        child.set_margin_top(10);
+        child.set_margin_bottom(4);
+        let arrow = gtk::Image::from_icon_name(if expanded {
+            "pan-down-symbolic"
+        } else {
+            "pan-end-symbolic"
+        });
+        arrow.set_pixel_size(12);
+        arrow.add_css_class("dim-label");
+        let label = gtk::Label::new(Some(title));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.add_css_class("sidebar-heading");
+        child.append(&arrow);
+        child.append(&label);
+        let button = gtk::Button::new();
+        button.set_child(Some(&child));
+        button.add_css_class("flat");
+        button.add_css_class("sidebar-section-header");
+        button.set_tooltip_text(Some(if expanded {
+            "Click to collapse"
+        } else {
+            "Click to expand"
+        }));
+        button.connect_clicked(move |_| on_toggle());
+        row.set_child(Some(&button));
+        self.list.append(&row);
+    }
+
+    pub fn rebuild(self: &Rc<Self>) {
         self.clear();
         // Places.
         self.add_header("Places");
@@ -234,11 +274,33 @@ impl Sidebar {
                 "Desktop",
                 "user-desktop-symbolic",
             ),
+            (
+                glib::UserDirectory::Templates,
+                "Templates",
+                "folder-templates-symbolic",
+            ),
+            (
+                glib::UserDirectory::PublicShare,
+                "Public",
+                "folder-publicshare-symbolic",
+            ),
         ];
         for (dir, label, icon) in specials {
-            if let Some(path) = glib::user_special_dir(dir)
-                && path.is_dir()
-            {
+            // Prefer the XDG user dir; fall back to the conventional folder
+            // under $HOME when user-dirs.dirs is missing (fresh or isolated
+            // XDG_CONFIG_HOME), so Downloads/Pictures/etc. always show up when
+            // those folders exist.
+            let resolved = glib::user_special_dir(dir)
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    let fallback = home.join(label);
+                    if fallback.is_dir() {
+                        Some(fallback)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(path) = resolved {
                 let uri = gio::File::for_path(&path).uri().to_string();
                 self.add_uri_row(label, icon, &uri, false);
             }
@@ -255,16 +317,28 @@ impl Sidebar {
             }
         }
 
-        // Mounted volumes.
+        // Mounted volumes (local drives plus remote GVFS mounts such as
+        // sftp://, smb:// and dav://; archive mounts are internal to browsing).
         let mut volumes: Vec<(String, String, String, gio::Mount)> = Vec::new();
         for mount in self.vm.mounts() {
             let root = mount.root();
-            let Some(path) = root.path() else { continue };
-            if path == Path::new("/") {
+            let uri = root.uri().to_string();
+            let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
+            let is_remote = matches!(
+                scheme.as_str(),
+                "sftp" | "smb" | "dav" | "davs" | "ftp" | "afp" | "nfs" | "network"
+            );
+            if scheme == "archive" {
                 continue;
             }
+            if !is_remote {
+                let Some(path) = root.path() else { continue };
+                if path == Path::new("/") {
+                    continue;
+                }
+            }
             let volume = mount.volume();
-            if volume.is_none() && mount.drive().is_none() {
+            if !is_remote && volume.is_none() && mount.drive().is_none() {
                 continue;
             }
             let label = match &volume {
@@ -273,17 +347,29 @@ impl Sidebar {
             };
             let icon = match &volume {
                 Some(v) => icon_name_from_gicon(&v.symbolic_icon()),
+                None if is_remote => "folder-remote-symbolic".to_string(),
                 None => "drive-harddisk-symbolic".to_string(),
             };
-            let uri = root.uri().to_string();
             volumes.push((label, icon, uri, mount));
         }
         if !volumes.is_empty() {
-            self.add_header("Devices");
-            for (label, icon, uri, mount) in volumes {
-                let row = self.build_volume_row(&label, &icon, &uri, &mount);
-                self.list.append(&row);
-                self.rows.borrow_mut().push((uri, row));
+            let expanded = self.devices_expanded.get();
+            let weak = Rc::downgrade(self);
+            let toggle: Rc<dyn Fn()> = Rc::new(move || {
+                if let Some(sidebar) = weak.upgrade() {
+                    sidebar
+                        .devices_expanded
+                        .set(!sidebar.devices_expanded.get());
+                    sidebar.rebuild();
+                }
+            });
+            self.add_collapsible_header("Devices", expanded, toggle);
+            if expanded {
+                for (label, icon, uri, mount) in volumes {
+                    let row = self.build_volume_row(&label, &icon, &uri, &mount);
+                    self.list.append(&row);
+                    self.rows.borrow_mut().push((uri, row));
+                }
             }
         }
         self.update_active();

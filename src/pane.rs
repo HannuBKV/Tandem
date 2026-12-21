@@ -395,6 +395,49 @@ impl Pane {
         self.tab_for_page(&page)
     }
 
+    pub fn tab_for_browser(&self, browser: &Rc<Browser>) -> Option<Rc<TabWidget>> {
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|t| Rc::ptr_eq(&t.browser, browser))
+            .cloned()
+    }
+
+    /// Replace this pane's tabs with `session` (used when applying a saved
+    /// workspace). Old pages are closed after the new ones exist so the pane
+    /// never runs out of tabs.
+    pub fn apply_tabs(self: &Rc<Self>, session: &PaneSession) {
+        let pages_model = self.tab_view.pages();
+        let old_pages: Vec<libadwaita::TabPage> = (0..pages_model.n_items())
+            .filter_map(|i| {
+                pages_model
+                    .item(i)
+                    .and_then(|o| o.downcast::<libadwaita::TabPage>().ok())
+            })
+            .collect();
+        let sessions: Vec<TabSession> = if session.tabs.is_empty() {
+            vec![home_tab_session()]
+        } else {
+            session.tabs.clone()
+        };
+        let mut new_pages: Vec<libadwaita::TabPage> = Vec::new();
+        for ts in &sessions {
+            let tab = self.add_tab(ts, false);
+            if let Some(page) = tab.page.borrow().clone() {
+                new_pages.push(page);
+            }
+        }
+        for page in old_pages {
+            self.tab_view.close_page(&page);
+        }
+        let index = session.active_tab.min(new_pages.len().saturating_sub(1));
+        if let Some(page) = new_pages.get(index).or_else(|| new_pages.first()) {
+            self.tab_view.set_selected_page(page);
+        }
+        self.sync_toolbar();
+        self.window.update_actions();
+    }
+
     pub fn active_browser(&self) -> Option<Rc<Browser>> {
         self.active_tab().map(|t| t.browser.clone())
     }
@@ -456,6 +499,9 @@ impl Pane {
         // Keep at least one tab in each pane: replace the last one with Home.
         if self.tab_view.n_pages() <= 1 {
             self.add_tab(&home_tab_session(), false);
+        }
+        if let Some(tab) = self.tab_for_page(page) {
+            self.window.tab_closing(&tab);
         }
         let child = page.child();
         self.tabs.borrow_mut().retain(|t| {

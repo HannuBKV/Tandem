@@ -38,9 +38,25 @@ pub fn pane_menu() -> gio::Menu {
                 item("New _Tab", "win.new-tab", None),
                 item("New _Folder…", "win.new-folder", None),
                 item("_Rename…", "win.rename", None),
+                item("_Batch Rename…", "win.batch-rename", None),
                 item("Move to _Trash", "win.trash", None),
                 item("Copy to Other Pane", "win.copy-other", None),
                 item("Move to Other Pane", "win.move-other", None),
+                item("_Link / Unlink Tabs", "win.link-tabs", None),
+            ],
+        ),
+    );
+    append_section(
+        &menu,
+        None,
+        &section(
+            None,
+            vec![
+                item("_Jump to Folder…", "win.jump-folder", None),
+                item("Search File _Contents…", "win.search-contents", None),
+                item("_Command Palette", "win.command-palette", None),
+                item("_Reload Folder", "win.reload", None),
+                item("Connect to _Server…", "win.connect-server", None),
             ],
         ),
     );
@@ -87,7 +103,33 @@ pub fn main_menu() -> gio::Menu {
             vec![
                 item("New _Tab", "win.new-tab", None),
                 item("New _Folder…", "win.new-folder", None),
+                item("_Batch Rename…", "win.batch-rename", None),
                 item("Open _Terminal", "win.toggle-terminal", None),
+            ],
+        ),
+    );
+    append_section(
+        &menu,
+        None,
+        &section(
+            None,
+            vec![
+                item("_Jump to Folder…", "win.jump-folder", None),
+                item("Search File _Contents…", "win.search-contents", None),
+                item("_Command Palette", "win.command-palette", None),
+                item("_Reload Folder", "win.reload", None),
+                item("Connect to _Server…", "win.connect-server", None),
+            ],
+        ),
+    );
+    append_section(
+        &menu,
+        Some("Workspaces"),
+        &section(
+            None,
+            vec![
+                item("_Save Workspace…", "win.save-workspace", None),
+                item("_Open Workspace…", "win.open-workspace", None),
             ],
         ),
     );
@@ -102,6 +144,7 @@ pub fn main_menu() -> gio::Menu {
                 item("Show Hidden Files", "win.toggle-hidden", None),
                 item("Show Sidebar", "win.toggle-sidebar", None),
                 item("Tandem View (Two Panes)", "win.toggle-tandem", None),
+                item("Link / Unlink Tabs", "win.link-tabs", None),
             ],
         ),
     );

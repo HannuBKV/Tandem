@@ -15,6 +15,8 @@ use crate::filter::{SortEntry, SortKey, SortSpec, cmp_entries, matches_filter};
 use crate::format::{self, Crumb};
 use crate::location::LocationTarget;
 use crate::preview::PreviewPanel;
+use crate::search::SearchMatch;
+use crate::search_ui::ContentSearch;
 use crate::session::{TabSession, ViewMode};
 use crate::window::WindowState;
 
@@ -50,12 +52,16 @@ struct BrowserState {
     forward: Vec<HistoryEntry>,
     pending_restore: Option<PendingRestore>,
     pending_saw_loading: bool,
+    /// Error from an operation that never reached the directory list (e.g. a
+    /// failed remote mount). Shown on the error page until cleared.
+    manual_error: Option<String>,
 }
 
 pub struct Browser {
     pub root: gtk::Overlay,
     pub stack: gtk::Stack,
     pub preview: Rc<PreviewPanel>,
+    pub search: ContentSearch,
     window: Rc<WindowState>,
     pane_index: usize,
     state: Rc<RefCell<BrowserState>>,
@@ -76,7 +82,7 @@ pub struct Browser {
     error_page: libadwaita::StatusPage,
     page: RefCell<Option<libadwaita::TabPage>>,
     mirroring: Cell<bool>,
-    error_buttons: RefCell<Option<(gtk::Button, gtk::Button)>>,
+    error_buttons: RefCell<Option<(gtk::Button, gtk::Button, gtk::Button)>>,
 }
 
 fn make_filter_func(state: Rc<RefCell<FilterState>>) -> impl Fn(&glib::Object) -> bool + 'static {
@@ -85,7 +91,7 @@ fn make_filter_func(state: Rc<RefCell<FilterState>>) -> impl Fn(&glib::Object) -
             return false;
         };
         let st = state.borrow();
-        if !st.show_hidden && info.is_hidden() {
+        if !st.show_hidden && info.boolean("standard::is-hidden") {
             return false;
         }
         matches_filter(&info.display_name(), &st.query)
@@ -96,7 +102,7 @@ fn sort_entry(info: &gio::FileInfo) -> SortEntry {
     SortEntry {
         name: info.display_name().to_string(),
         is_dir: info.file_type() == gio::FileType::Directory,
-        size: info.size().max(0) as u64,
+        size: format::file_size(info),
         mtime: info.attribute_uint64("time::modified") as i64,
         content_type: info
             .content_type()
@@ -245,7 +251,7 @@ fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
         if info.file_type() == gio::FileType::Directory {
             size.set_text("");
         } else {
-            size.set_text(&format::human_size(info.size().max(0) as u64));
+            size.set_text(&format::human_size(format::file_size(&info)));
         }
         let mtime = info.attribute_uint64("time::modified") as i64;
         date.set_text(&format::format_mtime(mtime));
@@ -365,6 +371,7 @@ impl Browser {
             forward: Vec::new(),
             pending_restore: None,
             pending_saw_loading: false,
+            manual_error: None,
         }));
         let filter_state = Rc::new(RefCell::new(FilterState {
             query: String::new(),
@@ -439,11 +446,13 @@ impl Browser {
 
         let loading_label = gtk::Label::new(Some("Loading…"));
         loading_label.add_css_class("dim-label");
+        let search = ContentSearch::new();
         stack.add_named(&centered(&loading_label, true), Some("loading"));
         stack.add_named(&empty_page, Some("empty"));
         stack.add_named(&nomatch_page, Some("nomatch"));
         stack.add_named(&error_page, Some("error"));
         stack.add_named(&view_stack, Some("view"));
+        stack.add_named(search.root(), Some("search"));
 
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         frame.add_css_class("browser-frame");
@@ -471,6 +480,7 @@ impl Browser {
             root,
             stack,
             preview,
+            search,
             window,
             pane_index,
             state,
@@ -495,6 +505,29 @@ impl Browser {
         });
         browser.setup_error_buttons();
         browser.connect_signals();
+        browser.setup_dnd();
+        {
+            let weak_exit = Rc::downgrade(&browser);
+            let weak_open = Rc::downgrade(&browser);
+            let weak_status = Rc::downgrade(&browser);
+            browser.search.set_handlers(
+                move || {
+                    if let Some(b) = weak_exit.upgrade() {
+                        b.exit_search();
+                    }
+                },
+                move |m| {
+                    if let Some(b) = weak_open.upgrade() {
+                        b.open_search_match(m);
+                    }
+                },
+            );
+            browser.search.set_status_handler(move || {
+                if let Some(b) = weak_status.upgrade() {
+                    b.sync_toolbar_ui();
+                }
+            });
+        }
         browser.init();
         browser
     }
@@ -503,15 +536,19 @@ impl Browser {
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.set_halign(gtk::Align::Center);
         buttons.set_margin_top(6);
+        let retry_btn = gtk::Button::with_label("Retry");
+        retry_btn.add_css_class("pill");
+        retry_btn.add_css_class("suggested-action");
         let home_btn = gtk::Button::with_label("Go Home");
         home_btn.add_css_class("pill");
-        home_btn.add_css_class("suggested-action");
         let close_btn = gtk::Button::with_label("Close Tab");
         close_btn.add_css_class("pill");
+        buttons.append(&retry_btn);
         buttons.append(&home_btn);
         buttons.append(&close_btn);
         self.error_page.set_child(Some(&buttons));
-        self.error_buttons.replace(Some((home_btn, close_btn)));
+        self.error_buttons
+            .replace(Some((retry_btn, home_btn, close_btn)));
     }
 
     pub fn set_page(self: &Rc<Self>, page: libadwaita::TabPage) {
@@ -521,7 +558,13 @@ impl Browser {
 
     fn init(self: &Rc<Self>) {
         // Wire error page buttons.
-        if let Some((home_btn, close_btn)) = self.error_buttons.borrow_mut().take() {
+        if let Some((retry_btn, home_btn, close_btn)) = self.error_buttons.borrow_mut().take() {
+            let weak = Rc::downgrade(self);
+            retry_btn.connect_clicked(move |_| {
+                if let Some(browser) = weak.upgrade() {
+                    browser.reload_or_remount();
+                }
+            });
             let weak = Rc::downgrade(self);
             home_btn.connect_clicked(move |_| {
                 if let Some(browser) = weak.upgrade() {
@@ -677,7 +720,10 @@ impl Browser {
     }
 
     pub fn error_text(&self) -> Option<String> {
-        self.dir_list.error().map(|err| err.message().to_string())
+        self.dir_list
+            .error()
+            .map(|err| err.message().to_string())
+            .or_else(|| self.state.borrow().manual_error.clone())
     }
 
     /// Display names of the visible items in current sort order.
@@ -693,6 +739,9 @@ impl Browser {
     }
 
     pub fn status_text(&self) -> String {
+        if let Some(text) = self.search.status_text() {
+            return text;
+        }
         let st = self.state.borrow();
         let loading = self.dir_list.is_loading();
         let shown = self.sort_model.n_items();
@@ -749,12 +798,27 @@ impl Browser {
         self.navigate_file(file, record);
     }
 
+    fn needs_mount(file: &gio::File) -> bool {
+        matches!(
+            file.uri_scheme().as_deref(),
+            Some("sftp" | "smb" | "dav" | "davs" | "ftp" | "afp" | "nfs")
+        )
+    }
+
     pub fn navigate_file(self: &Rc<Self>, target: gio::File, record: bool) {
+        if Self::needs_mount(&target) {
+            self.mount_and_navigate(target, record);
+            return;
+        }
+        self.navigate_direct(target, record);
+    }
+
+    fn navigate_direct(self: &Rc<Self>, target: gio::File, record: bool) {
         let new_uri = target.uri().to_string();
         let current_uri = self.state.borrow().uri.clone();
         if new_uri == current_uri {
             self.apply_filter_value(String::new(), false);
-            self.reload();
+            self.reload_or_remount();
             return;
         }
         if record {
@@ -766,7 +830,61 @@ impl Browser {
         self.set_location(target, None);
     }
 
+    /// Mount a remote GIO location (SFTP/SMB/WebDAV/FTP) with the GTK mount
+    /// dialog when credentials are needed, then navigate on success.
+    fn mount_and_navigate(self: &Rc<Self>, target: gio::File, record: bool) {
+        if record {
+            let entry = self.capture_history_entry();
+            let mut st = self.state.borrow_mut();
+            st.back.push(entry);
+            st.forward.clear();
+        }
+        self.state.borrow_mut().manual_error = None;
+        let browser = self.clone();
+        let target2 = target.clone();
+        let op = gtk::MountOperation::new(Some(&self.window.window));
+        target.mount_enclosing_volume(
+            gio::MountMountFlags::NONE,
+            Some(&op),
+            None::<&gio::Cancellable>,
+            move |result| match result {
+                Ok(()) => browser.set_location(target2, None),
+                // Already-mounted locations are fine to enumerate directly;
+                // this is the normal path for Retry after a dropped server.
+                Err(err) if err.matches(gio::IOErrorEnum::AlreadyMounted) => {
+                    browser.set_location(target2, None);
+                }
+                Err(err) => {
+                    let message =
+                        format!("Couldn't connect to {}: {}", target2.uri(), err.message());
+                    browser.set_mount_error(target2, &message);
+                }
+            },
+        );
+    }
+
+    fn set_mount_error(self: &Rc<Self>, target: gio::File, message: &str) {
+        let uri = target.uri().to_string();
+        {
+            let mut st = self.state.borrow_mut();
+            st.location = target;
+            st.uri = uri;
+            st.filter.clear();
+            st.manual_error = Some(message.to_string());
+            st.pending_restore = None;
+        }
+        self.search.deactivate();
+        self.preview.show_items(&[]);
+        self.dir_list.set_file(None::<&gio::File>);
+        self.refresh_state();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
     fn set_location(self: &Rc<Self>, target: gio::File, restore: Option<PendingRestore>) {
+        if self.search.is_active() {
+            self.search.deactivate();
+        }
         {
             let mut st = self.state.borrow_mut();
             st.location = target.clone();
@@ -774,6 +892,7 @@ impl Browser {
             st.filter.clear();
             st.pending_restore = restore;
             st.pending_saw_loading = false;
+            st.manual_error = None;
         }
         self.filter_state.borrow_mut().query.clear();
         self.reapply_filter();
@@ -781,6 +900,16 @@ impl Browser {
         self.list_sel.unselect_all();
         self.grid_sel.unselect_all();
         self.mirroring.set(false);
+        // GtkDirectoryList ignores set_file for the same location, so clear it
+        // first when reloading (retry after a failed mount/enumeration).
+        if self
+            .dir_list
+            .file()
+            .map(|f| f.equal(&target))
+            .unwrap_or(false)
+        {
+            self.dir_list.set_file(None::<&gio::File>);
+        }
         self.dir_list.set_file(Some(&target));
         if self.dir_list.is_loading() {
             self.state.borrow_mut().pending_saw_loading = true;
@@ -788,10 +917,21 @@ impl Browser {
         self.preview.show_items(&[]);
         self.refresh_state();
         self.focus_view();
+        self.window.on_browser_navigated(self, &target);
     }
 
-    fn reload(self: &Rc<Self>) {
+    /// Reload the current folder; for remote schemes this also retries the
+    /// mount, so a dropped connection can recover with Retry / Ctrl+R.
+    pub fn reload_or_remount(self: &Rc<Self>) {
+        if self.search.is_active() {
+            self.search.deactivate();
+        }
         let target = self.location();
+        self.state.borrow_mut().manual_error = None;
+        if Self::needs_mount(&target) {
+            self.mount_and_navigate(target, false);
+            return;
+        }
         self.dir_list.set_file(None::<&gio::File>);
         self.dir_list.set_file(Some(&target));
         self.refresh_state();
@@ -839,6 +979,10 @@ impl Browser {
     }
 
     pub fn focus_view(&self) {
+        if self.search.is_active() {
+            self.search.focus_entry();
+            return;
+        }
         let visible = self.stack.visible_child_name();
         if visible.as_deref() == Some("view") {
             match self.state.borrow().view_mode {
@@ -864,6 +1008,10 @@ impl Browser {
             .filter_map(|info| self.file_for_info(&info).map(|f| (info, f)))
             .collect();
         self.preview.show_items(&items);
+    }
+
+    pub fn select_pos_for_test(&self, pos: u32) {
+        self.select_single_pos(pos);
     }
 
     fn select_single_pos(&self, pos: u32) {
@@ -966,6 +1114,15 @@ impl Browser {
         };
         if info.file_type() == gio::FileType::Directory {
             self.navigate_file(file, true);
+            return;
+        }
+        let content_type = info
+            .content_type()
+            .map(|c| c.to_string())
+            .unwrap_or_default();
+        let name = info.display_name().to_string();
+        if crate::archive::is_archive_name(&name, &content_type) {
+            self.open_archive(file);
             return;
         }
         let launcher = gtk::FileLauncher::new(Some(&file));
@@ -1135,6 +1292,9 @@ impl Browser {
     pub fn refresh_hidden(&self) {
         self.filter_state.borrow_mut().show_hidden = self.window.settings.borrow().show_hidden;
         self.reapply_filter();
+        if self.search.is_active() {
+            self.search.rerun();
+        }
         self.refresh_state();
     }
 
@@ -1170,7 +1330,13 @@ impl Browser {
         let base_n = self.dir_list.n_items();
         let shown_n = self.sort_model.n_items();
         let filter = self.state.borrow().filter.clone();
-        let page_name = if let Some(err) = &err {
+        let manual_error = self.state.borrow().manual_error.clone();
+        let page_name = if self.search.is_active() {
+            "search"
+        } else if let Some(message) = &manual_error {
+            self.error_page.set_description(Some(message));
+            "error"
+        } else if let Some(err) = &err {
             self.error_page.set_description(Some(err.message()));
             "error"
         } else if loading && base_n == 0 && shown_n == 0 {
@@ -1222,6 +1388,177 @@ impl Browser {
         self.try_apply_pending_restore();
         self.sync_toolbar_ui();
         self.window.update_actions();
+    }
+
+    pub fn search_active(&self) -> bool {
+        self.search.is_active()
+    }
+
+    pub fn enter_content_search(self: &Rc<Self>) {
+        if !self.is_local_dir() {
+            self.window
+                .toast("Content search works in local folders only");
+            return;
+        }
+        let show_hidden = self.window.settings.borrow().show_hidden;
+        self.search.activate(self.local_path(), show_hidden);
+        self.refresh_state();
+        self.search.focus_entry();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    pub fn exit_search(self: &Rc<Self>) {
+        if !self.search.is_active() {
+            return;
+        }
+        self.search.deactivate();
+        self.refresh_state();
+        self.focus_view();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    pub fn open_search_match(self: &Rc<Self>, found: &SearchMatch) {
+        let file = gio::File::for_path(&found.path);
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        let window = self.window.clone();
+        let name = found
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| found.path.display().to_string());
+        launcher.launch(
+            Some(&self.window.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Err(err) = result {
+                    window.toast(&format!("Couldn't open “{name}”: {}", err.message()));
+                }
+            },
+        );
+    }
+
+    /// Mount `file` as an archive through GVFS and navigate into it.
+    pub fn open_archive(self: &Rc<Self>, file: gio::File) {
+        let display_name = file
+            .basename()
+            .map(|b| b.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.uri().to_string());
+        let spec = crate::archive::archive_mount_uri(&file);
+        let spec_file = gio::File::for_uri(&spec);
+        let browser = self.clone();
+        let window = self.window.clone();
+        spec_file.mount_enclosing_volume(
+            gio::MountMountFlags::NONE,
+            None::<&gtk::MountOperation>,
+            None::<&gio::Cancellable>,
+            move |result| match result {
+                Ok(()) => {
+                    let monitor = gio::VolumeMonitor::get();
+                    let mut found = None;
+                    for mount in monitor.mounts() {
+                        let location = mount.default_location();
+                        let uri = location.uri().to_string();
+                        let decoded = crate::archive::percent_decode(&uri);
+                        if decoded.trim_end_matches('/') == spec.trim_end_matches('/')
+                            || uri.trim_end_matches('/') == spec.trim_end_matches('/')
+                        {
+                            found = Some(location);
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(location) => browser.navigate_direct(location, true),
+                        None => window.error_dialog(
+                            "Couldn't Open Archive",
+                            &format!(
+                                "“{display_name}” was mounted but its location could not be found."
+                            ),
+                        ),
+                    }
+                }
+                Err(err) => window.error_dialog(
+                    "Couldn't Open Archive",
+                    &format!("“{display_name}”: {}", err.message()),
+                ),
+            },
+        );
+    }
+
+    fn setup_dnd(self: &Rc<Self>) {
+        // Outbound: drag the selected files as a GdkFileList. A controller can
+        // only belong to one widget, so each view gets its own drag source.
+        for attach in [
+            |browser: &Rc<Self>, drag: gtk::DragSource| {
+                browser.list_view.add_controller(drag);
+            },
+            |browser: &Rc<Self>, drag: gtk::DragSource| {
+                browser.grid_view.add_controller(drag);
+            },
+        ] {
+            let drag = gtk::DragSource::new();
+            drag.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
+            let weak = Rc::downgrade(self);
+            drag.connect_prepare(move |_, _, _| {
+                let b = weak.upgrade()?;
+                let files = b.selected_files();
+                if files.is_empty() {
+                    return None;
+                }
+                let list = gtk::gdk::FileList::from_array(&files);
+                let value = list.to_value();
+                Some(gtk::gdk::ContentProvider::for_value(&value))
+            });
+            attach(self, drag);
+        }
+
+        // Inbound: drop local files into the current folder (copy).
+        let target = gtk::DropTarget::new(
+            gtk::gdk::FileList::static_type(),
+            gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE,
+        );
+        {
+            let weak = Rc::downgrade(self);
+            target.connect_drop(move |_, value, _, _| {
+                let Some(b) = weak.upgrade() else {
+                    return false;
+                };
+                b.handle_drop(value)
+            });
+        }
+        self.root.add_controller(target);
+    }
+
+    fn handle_drop(self: &Rc<Self>, value: &glib::Value) -> bool {
+        let Ok(list) = value.get::<gtk::gdk::FileList>() else {
+            return false;
+        };
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for file in list.files() {
+            match file.path() {
+                Some(path) => paths.push(path),
+                None => {
+                    self.window.toast("Only local files can be dropped here");
+                    return false;
+                }
+            }
+        }
+        let Some(dest) = self.local_path() else {
+            self.window
+                .toast("Files can only be dropped into local folders");
+            return false;
+        };
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| p.parent() != Some(dest.as_path()))
+            .collect();
+        if paths.is_empty() {
+            return false;
+        }
+        let dest_label = self.display_name();
+        self.window.transfer().start_copy(paths, dest, dest_label);
+        true
     }
 
     fn connect_signals(self: &Rc<Self>) {

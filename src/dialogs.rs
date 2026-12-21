@@ -146,6 +146,10 @@ const SHORTCUTS_UI: &str = r#"
             <child><object class="GtkShortcutsShortcut"><property name="title">Parent folder</property><property name="accelerator">&lt;Alt&gt;Up</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Open</property><property name="accelerator">Return</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Filter this folder</property><property name="accelerator">&lt;Primary&gt;f</property></object></child>
+            <child><object class="GtkShortcutsShortcut"><property name="title">Search file contents</property><property name="accelerator">&lt;Primary&gt;&lt;Shift&gt;f</property></object></child>
+            <child><object class="GtkShortcutsShortcut"><property name="title">Jump to folder</property><property name="accelerator">&lt;Primary&gt;&lt;Shift&gt;l</property></object></child>
+            <child><object class="GtkShortcutsShortcut"><property name="title">Command palette</property><property name="accelerator">&lt;Primary&gt;&lt;Shift&gt;p</property></object></child>
+            <child><object class="GtkShortcutsShortcut"><property name="title">Reload / reconnect folder</property><property name="accelerator">&lt;Primary&gt;r</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Show hidden files</property><property name="accelerator">&lt;Primary&gt;h</property></object></child>
           </object>
         </child>
@@ -162,7 +166,7 @@ const SHORTCUTS_UI: &str = r#"
           <object class="GtkShortcutsGroup">
             <property name="title">Files</property>
             <child><object class="GtkShortcutsShortcut"><property name="title">New folder</property><property name="accelerator">&lt;Primary&gt;&lt;Shift&gt;n</property></object></child>
-            <child><object class="GtkShortcutsShortcut"><property name="title">Rename</property><property name="accelerator">F2</property></object></child>
+            <child><object class="GtkShortcutsShortcut"><property name="title">Rename (multiple: batch)</property><property name="accelerator">F2</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Move to Trash</property><property name="accelerator">Delete</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Copy to other pane</property><property name="accelerator">F5</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Move to other pane</property><property name="accelerator">F6</property></object></child>

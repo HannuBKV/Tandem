@@ -89,3 +89,48 @@ listbox.navigation-sidebar row.active-place {
 .transfer-bar {
   border-top: 1px solid alpha(currentColor, 0.12);
 }
+
+
+/* Quick switcher (Jump to Folder / Command Palette) */
+popover.quick-switcher > contents {
+  padding: 0;
+  border-radius: 14px;
+}
+.quick-list row {
+  border-radius: 8px;
+}
+.quick-list row:selected {
+  background: alpha(currentColor, 0.1);
+}
+
+/* Content search page */
+.search-results row {
+  border-radius: 0;
+}
+.search-result-title {
+  font-weight: 600;
+}
+.content-search searchentry {
+  min-height: 36px;
+}
+
+/* Batch rename preview */
+.batch-preview {
+  background: transparent;
+}
+.batch-preview-frame {
+  border: 1px solid alpha(currentColor, 0.15);
+  border-radius: 10px;
+}
+.batch-preview row:nth-child(odd) {
+  background: alpha(currentColor, 0.035);
+}
+
+
+/* Collapsible sidebar sections */
+button.sidebar-section-header {
+  padding: 0;
+  min-height: 0;
+  background: transparent;
+  box-shadow: none;
+}

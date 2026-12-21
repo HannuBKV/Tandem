@@ -88,8 +88,30 @@ pub struct TransferManager {
     label: gtk::Label,
     progress: gtk::ProgressBar,
     cancel_btn: gtk::Button,
+    queue_label: gtk::Label,
+    queue_btn: gtk::MenuButton,
+    queue_box: gtk::Box,
     state: Rc<RefCell<TmState>>,
     window: Rc<WindowState>,
+}
+
+impl OpRequest {
+    fn description(&self) -> String {
+        let n = self.sources.len();
+        match self.kind {
+            OpKind::Copy => format!(
+                "Copy {n} item{} → {}",
+                if n == 1 { "" } else { "s" },
+                self.dest_label
+            ),
+            OpKind::Move => format!(
+                "Move {n} item{} → {}",
+                if n == 1 { "" } else { "s" },
+                self.dest_label
+            ),
+            OpKind::Trash => format!("Trash {n} item{}", if n == 1 { "" } else { "s" }),
+        }
+    }
 }
 
 impl TransferManager {
@@ -114,8 +136,28 @@ impl TransferManager {
         cancel_btn.add_css_class("flat");
         cancel_btn.set_tooltip_text(Some("Cancel the current transfer"));
 
+        let queue_label = gtk::Label::new(None);
+        queue_label.add_css_class("dim-label");
+        queue_label.add_css_class("caption");
+        queue_label.set_tooltip_text(Some("Transfers waiting after the current one"));
+        let queue_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        queue_box.set_margin_top(8);
+        queue_box.set_margin_bottom(8);
+        queue_box.set_margin_start(10);
+        queue_box.set_margin_end(10);
+        let queue_popover = gtk::Popover::new();
+        queue_popover.set_child(Some(&queue_box));
+        let queue_btn = gtk::MenuButton::new();
+        queue_btn.set_icon_name("view-list-symbolic");
+        queue_btn.add_css_class("flat");
+        queue_btn.set_tooltip_text(Some("Show queued transfers"));
+        queue_btn.set_popover(Some(&queue_popover));
+        queue_btn.set_visible(false);
+
         root.append(&label);
         root.append(&progress);
+        root.append(&queue_label);
+        root.append(&queue_btn);
         root.append(&cancel_btn);
 
         let mgr = Rc::new(TransferManager {
@@ -123,6 +165,9 @@ impl TransferManager {
             label,
             progress,
             cancel_btn,
+            queue_label,
+            queue_btn,
+            queue_box,
             state: Rc::new(RefCell::new(TmState {
                 queue: VecDeque::new(),
                 running: false,
@@ -139,7 +184,57 @@ impl TransferManager {
                 mgr.request_cancel();
             });
         }
+        mgr.refresh_queue_ui();
         mgr
+    }
+
+    fn refresh_queue_ui(self: &Rc<Self>) {
+        let entries: Vec<String> = self
+            .state
+            .borrow()
+            .queue
+            .iter()
+            .map(|request| request.description())
+            .collect();
+        while let Some(child) = self.queue_box.first_child() {
+            self.queue_box.remove(&child);
+        }
+        for (idx, text) in entries.iter().enumerate() {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let title = gtk::Label::new(Some(text));
+            title.set_xalign(0.0);
+            title.set_hexpand(true);
+            title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let remove = gtk::Button::with_label("Remove");
+            remove.add_css_class("flat");
+            let mgr = self.clone();
+            remove.connect_clicked(move |_| {
+                mgr.remove_queued(idx);
+            });
+            row.append(&title);
+            row.append(&remove);
+            self.queue_box.append(&row);
+        }
+        if entries.is_empty() {
+            self.queue_label.set_text("");
+            self.queue_label.set_visible(false);
+            self.queue_btn.set_visible(false);
+        } else {
+            self.queue_label
+                .set_text(&format!("{} queued", entries.len()));
+            self.queue_label.set_visible(true);
+            self.queue_btn.set_visible(true);
+        }
+    }
+
+    fn remove_queued(self: &Rc<Self>, idx: usize) {
+        {
+            let mut st = self.state.borrow_mut();
+            if idx < st.queue.len() {
+                st.queue.remove(idx);
+            }
+        }
+        self.refresh_queue_ui();
     }
 
     fn request_cancel(&self) {
@@ -194,6 +289,8 @@ impl TransferManager {
             let mut st = self.state.borrow_mut();
             if st.running {
                 st.queue.push_back(request);
+                drop(st);
+                self.refresh_queue_ui();
                 return;
             }
         }
@@ -214,6 +311,7 @@ impl TransferManager {
         self.progress.set_fraction(0.0);
         self.cancel_btn.set_sensitive(true);
         self.label.set_text(&format!("{}…", request.kind.verb()));
+        self.refresh_queue_ui();
 
         let sender = tx.clone();
         std::thread::spawn(move || {
@@ -282,10 +380,13 @@ impl TransferManager {
                 self.start_next(next);
                 return glib::ControlFlow::Continue;
             }
-            let mut st = self.state.borrow_mut();
-            st.running = false;
-            st.polling = false;
+            {
+                let mut st = self.state.borrow_mut();
+                st.running = false;
+                st.polling = false;
+            }
             self.root.set_visible(false);
+            self.refresh_queue_ui();
             return glib::ControlFlow::Break;
         }
         glib::ControlFlow::Continue

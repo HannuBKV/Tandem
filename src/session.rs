@@ -11,6 +11,7 @@ use crate::filter::{SortKey, SortSpec};
 pub const APP_DIR: &str = "tandem";
 pub const SESSION_FILE: &str = "session.json";
 pub const SETTINGS_FILE: &str = "settings.json";
+pub const WORKSPACES_FILE: &str = "workspaces.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -156,6 +157,19 @@ impl Default for Settings {
     }
 }
 
+/// Saved workspace: a named copy of both panes' tabs and split.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    #[serde(default)]
+    pub panes: [PaneSession; 2],
+    #[serde(default)]
+    pub active_pane: usize,
+    #[serde(default)]
+    pub pane_position: Option<i32>,
+}
+
+pub type WorkspaceMap = std::collections::BTreeMap<String, Workspace>;
+
 /// `$XDG_CONFIG_HOME/tandem` or `~/.config/tandem`.
 pub fn config_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
@@ -205,6 +219,26 @@ pub fn load_settings_from(dir: &Path) -> Settings {
 pub fn save_settings_to(dir: &Path, settings: &Settings) -> io::Result<()> {
     let text = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
     write_atomic(&dir.join(SETTINGS_FILE), &text)
+}
+
+pub fn load_workspaces_from(dir: &Path) -> WorkspaceMap {
+    fs::read_to_string(dir.join(WORKSPACES_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<WorkspaceMap>(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_workspaces_to(dir: &Path, workspaces: &WorkspaceMap) -> io::Result<()> {
+    let text = serde_json::to_vec_pretty(workspaces).map_err(io::Error::other)?;
+    write_atomic(&dir.join(WORKSPACES_FILE), &text)
+}
+
+pub fn load_workspaces() -> WorkspaceMap {
+    load_workspaces_from(&config_dir())
+}
+
+pub fn save_workspaces(workspaces: &WorkspaceMap) -> io::Result<()> {
+    save_workspaces_to(&config_dir(), workspaces)
 }
 
 pub fn load_session() -> Option<Session> {
@@ -322,6 +356,31 @@ mod tests {
         assert!(!loaded.sidebar_visible);
         assert!(loaded.tandem);
         assert!(loaded.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn workspaces_roundtrip_and_corrupt_ignored() {
+        let dir = TempDir::new("workspaces");
+        assert!(load_workspaces_from(dir.path()).is_empty());
+        let mut map = WorkspaceMap::new();
+        let mut ws = Workspace {
+            panes: Session::initial("file:///home/hannu").panes,
+            active_pane: 1,
+            pane_position: Some(700),
+        };
+        ws.panes[1].tabs.push(TabSession {
+            location: "file:///tmp/project".into(),
+            view_mode: ViewMode::Grid,
+            sort: SortSpec::default(),
+            pinned: false,
+        });
+        map.insert("Asset pass".into(), ws.clone());
+        save_workspaces_to(dir.path(), &map).unwrap();
+        let loaded = load_workspaces_from(dir.path());
+        assert_eq!(loaded.get("Asset pass"), Some(&ws));
+        assert!(!dir.path().join("workspaces.tmp").exists());
+        fs::write(dir.path().join(WORKSPACES_FILE), b"{broken").unwrap();
+        assert!(load_workspaces_from(dir.path()).is_empty());
     }
 
     #[test]

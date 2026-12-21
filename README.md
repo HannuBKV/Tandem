@@ -5,7 +5,10 @@ GTK4 and Libadwaita. Left and right panes are independent (tabs, history,
 filter, sort, view mode and terminal per tab), so an asset folder on one side
 and a project folder on the other can be worked on side by side. A **Tandem**
 toggle in the header bar collapses the window to a single column when two
-panes are not needed.
+panes are not needed. v0.2 adds drag and drop, a visible transfer queue, batch
+rename with a live diff, content search, a command palette, folder jumping,
+linked tabs, saved workspaces, GVFS remote folders and archives, and PDF/video
+previews.
 
 ## Stack and versions (verified on this host)
 
@@ -49,14 +52,15 @@ Configuration and session data live in the XDG config directory:
 
 - `~/.config/tandem/settings.json` — hidden files, sidebar, tandem mode, bookmarks
 - `~/.config/tandem/session.json` — window size, pane split, panes, tabs, active pane/tab, view mode, sort, pin state
+- `~/.config/tandem/workspaces.json` — saved workspaces (name → panes, active pane, split position)
 
-Both are written atomically (temp file + rename) and are ignored when corrupt.
+All are written atomically (temp file + rename) and ignored when corrupt.
 
 ## Packaging (.deb)
 
 ```bash
 scripts/build-deb.sh                       # cargo build --release + dpkg-deb
-sudo apt install ./dist/tandem_0.1.0_amd64.deb
+sudo apt install ./dist/tandem_0.2.0_amd64.deb
 ```
 
 The script stages and builds `dist/tandem_<version>_<arch>.deb` (ignored by git)
@@ -69,8 +73,11 @@ with:
 - `/usr/share/doc/tandem/{README.md,LICENSE.md,copyright}`
 
 Runtime dependencies: `libgtk-4-1`, `libadwaita-1-0`, `libvte-2.91-gtk4-0`,
-`libglib2.0-0t64`, `libgdk-pixbuf-2.0-0`, `libc6`; `gvfs-backends` is
-recommended for remote locations. The desktop file passes
+`libglib2.0-0t64`, `libgdk-pixbuf-2.0-0`, `libc6`; recommended helpers:
+`gvfs-backends` (SFTP/SMB/WebDAV and archive mounts), `ripgrep` (content
+search), `poppler-utils` (`pdftocairo` for PDF previews) and
+`gstreamer1.0-tools` (video frame previews). Content search also looks for
+`~/.local/bin/rg` and honours `$TANDEM_RG`. The desktop file passes
 `desktop-file-validate` and the metainfo passes `appstreamcli validate --no-net`.
 The app sets its own window icon when `dev.tandem.Tandem` is installed in the
 icon theme.
@@ -112,6 +119,60 @@ icon theme.
 - [x] **Packaging** — desktop entry, scalable app icon, AppStream metainfo and
   an Ubuntu `.deb` built by `scripts/build-deb.sh`.
 
+## v0.2 features
+
+- [x] **Drag and drop** — drag the selected rows as a file list to another app
+  or pane; dropping local files onto a pane copies them into that folder
+  through the transfer queue (no drag image/cursor overlay; dropping is
+  copy-only, use F6 for moving).
+- [x] **Transfer queue** — the transfer bar shows "N queued" with a popover
+  listing pending operations and a Remove button for each; the current
+  operation's progress/cancel/conflict handling is unchanged.
+- [x] **Batch rename** — F2 on multiple selected files (or the menu/command
+  palette) opens a wide dialog with two modes: name pattern (`{name}`, `{ext}`,
+  `{n}`; extension kept automatically unless `{ext}` is used) and Find &
+  Replace on the stem. A live old → new list marks unchanged/duplicate/
+  invalid/existing-name conflicts and disables Rename until clean. Applying
+  uses a two-phase rename so swaps and cycles work, with validation before
+  anything touches disk.
+- [x] **Jump to Folder** — Ctrl+Shift+L opens a searchable quick switcher with
+  recent folders, bookmarks, places, ancestors of the current folder and its
+  immediate subfolders.
+- [x] **Content search** — Ctrl+Shift+F opens a ripgrep page for the current
+  folder: debounced search-as-you-type, `file:line + snippet` results,
+  hidden-file toggle respected, max 300 matches (truncation noted), errors
+  (bad regex, missing `rg`) shown inline; click a result to open the file,
+  Esc returns to the folder.
+- [x] **Command palette** — Ctrl+Shift+P with a filterable list of ~35
+  commands (navigation, view/sort, files, workspaces, bookmarks, remote,
+  shortcuts, about, quit) plus entries for saved workspaces.
+- [x] **Linked tabs** — link the active tabs of both panes (menu/command
+  palette); both tab pages show a link indicator and navigating inside one
+  root mirrors the relative path into the partner tab. Navigating outside the
+  linked root unlinks and reports it; closing a linked tab unlinks.
+- [x] **Saved workspaces** — Save/Open Workspace (menu, palette, chooser
+  dialog); a workspace stores both panes' tabs, active tab/pane and split,
+  persists in `workspaces.json`, and restores by replacing the panes' tabs
+  (forcing Tandem mode) and the split.
+- [x] **Remote folders (GVFS)** — typing or connecting to `sftp://`, `smb://`,
+  `dav://`, `davs://`, `ftp://`, `afp://` or `nfs://` mounts through GIO with
+  the GTK mount dialog when credentials are needed, then lists the folder.
+  Remote mounts appear under Devices in the sidebar. Failed mounts show the
+  recovery page; **Retry** / Ctrl+R remounts or re-enumerates and recovers
+  after a dropped connection.
+- [x] **Archive browsing** — activating a zip/tar/7z/rar/iso/etc. file mounts it
+  through the GVFS archive backend and browses it like a folder (breadcrumbs
+  show `archive.zip › inner › …`, inner folders work, read-only).
+- [x] **PDF and video previews** — Space on a PDF renders page 1 with
+  `pdftocairo` (caption "PDF — page 1"); video files render the first frame
+  with GStreamer plus a caption from `gst-discoverer-1.0`
+  ("Video · 480×270 · 0:02"). Both run on worker threads with a 12 s timeout
+  and fall back to the info page with an explanation when helpers are missing.
+- [x] **Sidebar** — special folders fall back to the conventional `~/Documents`,
+  `~/Downloads`, `~/Pictures`, `~/Music`, `~/Videos`, `~/Desktop`,
+  `~/Templates`, `~/Public` when `user-dirs.dirs` is unavailable, and the
+  Devices section has a collapsible disclosure header.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -122,13 +183,17 @@ icon theme.
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab (the last tab is kept) |
 | `Ctrl+H` | Toggle hidden files |
 | `Space` / `Esc` | Toggle preview / clear filter, close preview, hide terminal |
-| `F2` / `F4` | Rename selection / toggle terminal |
+| `F2` / `F4` | Rename selection (multi-selection opens Batch Rename) / toggle terminal |
 | `F5` / `F6` | Copy / move selection to the opposite pane |
 | `Delete` | Move selection to Trash |
 | `F8` | Toggle Tandem (two panes / one column) |
 | `F9` | Toggle sidebar |
 | `Ctrl+Shift+N` | New folder |
 | `Ctrl+F` | Focus the filter entry |
+| `Ctrl+Shift+F` | Search file contents (ripgrep) in the current folder |
+| `Ctrl+Shift+L` | Jump to Folder |
+| `Ctrl+Shift+P` | Command palette |
+| `Ctrl+R` | Reload / reconnect the current folder |
 | `Ctrl+D` | Toggle bookmark for the current folder |
 | `Ctrl+A` | Select all |
 | `Ctrl+1` / `Ctrl+2` | List view / grid view |
@@ -167,9 +232,9 @@ The engine lives in `src/ops.rs`, is UI-independent and is exercised by
   the error explains why — there is no automatic permanent delete.
 - FIFOs/sockets/devices are skipped and counted as unsupported.
 
-`tests/ui.rs` automates the three v0.1 acceptance scenarios that need a running
-GTK main loop (it skips itself when neither `DISPLAY` nor `WAYLAND_DISPLAY` is
-set; run it with a display, e.g.
+`tests/ui.rs` automates the acceptance scenarios that need a running GTK main
+loop (it skips itself when neither `DISPLAY` nor `WAYLAND_DISPLAY` is set; run
+it with a display, e.g.
 `WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/1000 cargo test --test ui`):
 
 1. Navigating to a 3000-entry folder returns immediately; switching tabs while
@@ -182,6 +247,26 @@ set; run it with a display, e.g.
    the other pane's files, shows the error/recovery state for the missing
    location, leaves the other pane untouched and recovers when navigating to a
    valid folder.
+4. Linked tabs mirror `Textures/` into the partner pane's root, and navigating
+   outside the linked root unlinks without moving the partner.
+5. Saved workspaces persist to `workspaces.json` and restore both panes' tabs,
+   locations and the active pane after the window was mutated.
+6. Opening a zip in the browser mounts it through the GVFS archive backend,
+   lists its entries, enters an inner folder and shows `bundle.zip › sub`
+   breadcrumbs (skipped if `gvfsd-archive` or `zip` is missing).
+7. PDF and video previews reach the image page with the expected captions
+   (`PDF — page 1`, `Video · …`), generated on the fly with `pdftocairo` and
+   `ffmpeg`+GStreamer when available.
+
+`tests/remote.rs` starts a small in-process WebDAV server, browses it through
+GVFS in a real window, turns the server off to check the error state, turns it
+back on and verifies Retry/reload recovery plus subfolder navigation (skipped
+without a display or `gvfsd-dav`).
+
+Library tests cover the new v0.2 planners: archive URI encoding/parsing, batch
+rename naming/collision rules, linked-tab path mapping, ripgrep argument
+building + vimgrep parsing + a real `rg` run, workspace persistence, PDF/video
+caption parsing, and the sidebar fallback/queue logic through UI hooks.
 
 Test fixtures are disposable temp directories (and `/dev/shm` for the
 cross-device tests, skipped automatically when unavailable), with an isolated
@@ -196,10 +281,32 @@ defaults; location parsing; natural sorting; filename filtering.
 
 ## Known limitations / not covered by automated tests
 
-- Drag and drop, transfer queue across restarts, batch rename, ripgrep content
-  search, command palette, saved workspaces, remote locations beyond GVFS
-  listing, archive/PDF/video previews, undo and folder sync are v0.2/v0.3 work
-  and are not implemented.
+- Drag and drop is implemented with GTK's `GdkFileList` drag source and drop
+  target (drop = copy into the target pane's folder), but synthetic pointer
+  drags are not reliable in the automation harness, so drag-out/drag-in was
+  verified by code path and compile checks only. Dropping onto a folder row or
+  moving by drop is not implemented (use F6 to move).
+- Remote support uses the same GVFS mount path for SFTP, SMB, WebDAV, FTP, AFP
+  and NFS; only WebDAV is covered end-to-end by `tests/remote.rs` (with a local
+  server), so SFTP/SMB auth dialogs and server-specific quirks were not tested
+  against live servers. Remote folders are browse/open only: file operations,
+  terminal and archive/PDF/video previews stay disabled there.
+- Archive browsing is read-only through the GVFS archive backend; activating
+  a file inside an archive is handed to the default application as an
+  `archive://` URI (may not open in every app), and nested archives are not
+  supported.
+- PDF/video previews show only page 1 / the first frame and depend on
+  `pdftocairo` and GStreamer (`gst-launch-1.0`, `gst-discoverer-1.0`); missing
+  helpers fall back to the info page with an explanation.
+- Content search uses `rg` from `$TANDEM_RG`, `/usr/bin/rg`, `/usr/local/bin/rg`,
+  `~/.local/bin/rg` or `$PATH`; it respects ripgrep's ignore files and the
+  hidden-file toggle, returns at most 300 matches (2 per file) and searches
+  file contents only in local folders.
+- Popover snapshots (Jump to Folder, Command Palette) were captured while the
+  window held focus; in scripted X11 runs an unfocused window can make a
+  popover map then autohide immediately, so that harness behaviour was not
+  treated as an app bug. Live filtering/execution in the palette was validated
+  by unit-level construction and snapshots, not by scripted pointer clicks.
 - The conflict dialog, context menus and toolbar buttons were exercised through
   keyboard shortcuts and a mix of direct UI actions; right-click context menus
   and the conflict dialog's buttons rely on the same action handlers that the
@@ -227,23 +334,29 @@ defaults; location parsing; natural sorting; filename filtering.
 | File | Purpose |
 | --- | --- |
 | `src/main.rs`, `src/app.rs` | Entry point, `AdwApplication`, CSS loading |
-| `src/window.rs` | Main window state, actions, key controller, tandem toggle, session build/save |
-| `src/pane.rs` | Pane: tab bar/view, toolbar, breadcrumbs, location/filter entries, status bar, terminal per tab |
-| `src/browser.rs` | Directory model (`GtkDirectoryList` → filter → sort → multi-selection), list/grid views, history, filtering, preview integration |
-| `src/preview.rs` | Preview panel (image/text/info), async workers with generation tokens |
+| `src/window.rs` | Main window state, actions, key controller, tandem toggle, session build/save, workspaces, linked tabs, quick switcher entry points, batch rename dialog |
+| `src/pane.rs` | Pane: tab bar/view, toolbar, breadcrumbs, location/filter entries, status bar, terminal per tab, tab replacement for workspaces |
+| `src/browser.rs` | Directory model (`GtkDirectoryList` → filter → sort → multi-selection), list/grid views, history, filtering, preview integration, DnD, remote mount/reload, archive opening, content-search page |
+| `src/preview.rs` | Preview panel (image, PDF, video first frame, text, info), async workers with generation tokens |
+| `src/search.rs`, `src/search_ui.rs` | Ripgrep argument building/vimgrep parsing/runner; embedded content-search page |
+| `src/quickjump.rs` | Quick switcher popover used by Jump to Folder and the command palette |
+| `src/batch.rs` | Batch rename rules, name pattern tokens, collision/duplicate detection |
+| `src/links.rs` | Linked-tab relative path mapping |
+| `src/archive.rs` | Archive mount URI building/parsing, archive name detection |
 | `src/terminal.rs` | VTE terminal pane, on-demand shell spawn |
-| `src/sidebar.rs` | Places, bookmarks, volumes and eject handling |
+| `src/sidebar.rs` | Places (with fallback folders), bookmarks, collapsible Devices section with remote mounts, eject handling |
 | `src/transfer.rs` | Transfer worker thread, progress bar, cancel, conflict dialog, result dialogs/toasts |
 | `src/dialogs.rs` | Rename/New Folder prompt, confirm/error dialogs, About, shortcuts window |
 | `src/menus.rs` | `Gio::Menu` models for the main and pane menus |
 | `src/filter.rs` | Name filter, natural ordering, sort specs (unit-tested) |
 | `src/location.rs` | Typed location parsing: `~`, relative, absolute, URIs |
-| `src/session.rs` | Settings/session structs and atomic XDG persistence |
+| `src/session.rs` | Settings/session/workspaces structs and atomic XDG persistence |
 | `src/ops.rs` | Copy/move/rename/new-folder/Trash engine with integrity rules |
 | `src/format.rs` | Size/date/mode formatting, breadcrumbs, display names |
 | `style.css` | Focus ring, preview card, sidebar, rows, terminal padding |
 | `tests/ops.rs` | File-operation integration tests |
-| `tests/ui.rs` | GTK main-loop acceptance tests (large dir switching, shell across tabs, unavailable location/bookmark restore) |
+| `tests/ui.rs` | GTK main-loop acceptance tests (7 scenarios: large dir switching, shell across tabs, unavailable location/bookmark restore, linked tabs, workspaces, archive browsing, PDF/video previews) |
+| `tests/remote.rs` | WebDAV through GVFS: browse, disconnect error, reconnect recovery, subfolder navigation |
 | `packaging/` | Desktop entry, app icon, AppStream metainfo, Debian copyright |
 | `scripts/build-deb.sh` | Builds `dist/tandem_<version>_<arch>.deb` |
 | `GNOME-File-Manager.md` | Project brief and roadmap (local file, git-ignored) |
