@@ -1,6 +1,6 @@
 [package]
 name = "tandem"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A dual-pane GNOME file manager"
 license = "MIT"
@@ -22,6 +22,7 @@ gio = { version = "0.22", features = ["v2_88"] }
 glib = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

@@ -142,6 +142,9 @@ pub struct Settings {
     pub sidebar_visible: bool,
     /// Tandem mode: two panes side by side (true) or a single column (false).
     pub tandem: bool,
+    /// Vim-style navigation keys (j/k/h/l, gg, G, /, :, u) in the file view.
+    #[serde(default)]
+    pub vim_keys: bool,
     /// Bookmarked locations as GIO URIs.
     pub bookmarks: Vec<String>,
 }
@@ -152,6 +155,7 @@ impl Default for Settings {
             show_hidden: false,
             sidebar_visible: true,
             tandem: true,
+            vim_keys: false,
             bookmarks: Vec::new(),
         }
     }
@@ -334,6 +338,7 @@ mod tests {
             show_hidden: true,
             sidebar_visible: false,
             tandem: false,
+            vim_keys: true,
             bookmarks: vec!["file:///home/hannu/3Dmodels".into()],
         };
         save_settings_to(dir.path(), &settings).unwrap();

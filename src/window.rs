@@ -4,6 +4,8 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{Duration, Instant};
 
 use gio::prelude::*;
 use gtk::gdk;
@@ -11,18 +13,23 @@ use gtk::glib;
 use gtk4 as gtk;
 use libadwaita::prelude::*;
 
+use crate::actions::{self, UserAction};
 use crate::batch::{self, BatchRule, PlanIssue};
 use crate::browser::Browser;
 use crate::dialogs;
+use crate::dupes::{self, DupGroup};
 use crate::filter::SortKey;
 use crate::format;
+use crate::keys::{self, BindAction, ShortcutsConfig, VimCmd};
 use crate::links::linked_target;
 use crate::ops::{self, OpErrorKind};
 use crate::pane::{Pane, TabWidget};
 use crate::quickjump::{QuickItem, QuickSwitcher};
 use crate::session::{self, Session, Settings, ViewMode, Workspace};
 use crate::sidebar::Sidebar;
+use crate::sync;
 use crate::transfer::{OpKind, TransferManager};
+use crate::undo::UndoOp;
 
 pub struct WindowState {
     pub app: libadwaita::Application,
@@ -46,6 +53,10 @@ pub struct WindowState {
     linked_tabs: RefCell<Option<LinkedTabs>>,
     link_sync_guard: Cell<bool>,
     recent_dirs: RefCell<Vec<PathBuf>>,
+    shortcuts: RefCell<ShortcutsConfig>,
+    user_actions: RefCell<Vec<UserAction>>,
+    undo_stack: RefCell<Vec<UndoOp>>,
+    vim_last_g: Cell<Option<Instant>>,
 }
 
 #[derive(Clone)]
@@ -147,6 +158,10 @@ impl WindowState {
             linked_tabs: RefCell::new(None),
             link_sync_guard: Cell::new(false),
             recent_dirs: RefCell::new(Vec::new()),
+            shortcuts: RefCell::new(ShortcutsConfig::load()),
+            user_actions: RefCell::new(actions::load_actions()),
+            undo_stack: RefCell::new(Vec::new()),
+            vim_last_g: Cell::new(None),
         });
 
         // Sidebar.
@@ -412,6 +427,19 @@ impl WindowState {
         self.set_bool_state("link-tabs", self.active_tab_linked());
         self.set_enabled("save-workspace", true);
         self.set_enabled("open-workspace", !self.workspaces.borrow().is_empty());
+        self.set_enabled("undo", !self.undo_stack.borrow().is_empty());
+        self.set_enabled("sync-folder", tandem && local_dir && other_local_dir);
+        self.set_enabled("find-duplicates", local_dir);
+        self.set_enabled("checksum", local_dir && selection == 1);
+        self.set_enabled("flat-view", local_dir);
+        self.set_bool_state(
+            "flat-view",
+            browser.as_ref().map(|b| b.flat_active()).unwrap_or(false),
+        );
+        self.set_bool_state("vim-navigation", self.settings.borrow().vim_keys);
+        self.set_enabled("custom-actions-edit", true);
+        self.set_enabled("custom-actions-run", local_dir && selection >= 1);
+        self.set_enabled("customize-shortcuts", true);
 
         let settings = self.settings.borrow();
         self.set_bool_state("toggle-hidden", settings.show_hidden);
@@ -544,6 +572,19 @@ impl WindowState {
         simple_action!("batch-rename", WindowState::batch_rename_dialog);
         simple_action!("save-workspace", WindowState::save_workspace_dialog);
         simple_action!("open-workspace", WindowState::open_workspace_chooser);
+        simple_action!("sync-folder", WindowState::sync_to_other_pane_dialog);
+        simple_action!("find-duplicates", WindowState::find_duplicates_dialog);
+        simple_action!("checksum", WindowState::checksum_dialog);
+        simple_action!("custom-actions-edit", WindowState::customize_actions_dialog);
+        simple_action!(
+            "custom-actions-run",
+            WindowState::open_custom_actions_run_chooser
+        );
+        simple_action!(
+            "customize-shortcuts",
+            WindowState::customize_shortcuts_dialog
+        );
+        simple_action!("undo", WindowState::undo_last);
 
         // Stateful boolean toggles handled via change-state.
         {
@@ -699,6 +740,30 @@ impl WindowState {
                 action.set_state(&new_value.to_variant());
                 ws.set_tab_link(new_value);
                 ws.update_actions();
+            });
+            self.window.add_action(&action);
+        }
+        {
+            let action = gio::SimpleAction::new_stateful("flat-view", None, &false.to_variant());
+            let ws = self.clone();
+            action.connect_change_state(move |action, value| {
+                let new_value = value.and_then(|v| v.get::<bool>()).unwrap_or(false);
+                action.set_state(&new_value.to_variant());
+                if let Some(b) = ws.active_browser() {
+                    b.set_flat_view(new_value);
+                }
+                ws.update_actions();
+            });
+            self.window.add_action(&action);
+        }
+        {
+            let action =
+                gio::SimpleAction::new_stateful("vim-navigation", None, &false.to_variant());
+            let ws = self.clone();
+            action.connect_change_state(move |action, value| {
+                let new_value = value.and_then(|v| v.get::<bool>()).unwrap_or(false);
+                action.set_state(&new_value.to_variant());
+                ws.set_vim_keys(new_value);
             });
             self.window.add_action(&action);
         }
@@ -998,6 +1063,7 @@ impl WindowState {
             |name| ops::validate_name(name).is_ok(),
             move |name| match ops::create_folder(&dir, &name) {
                 Ok(path) => {
+                    ws.push_undo(UndoOp::NewFolder { path: path.clone() });
                     browser_clone.reveal_path(&path);
                 }
                 Err(err) => {
@@ -1042,6 +1108,10 @@ impl WindowState {
             |name| ops::validate_name(name).is_ok(),
             move |new_name| match ops::rename_path(&src_path, &new_name, false) {
                 Ok(new_path) => {
+                    ws.push_undo(UndoOp::Rename {
+                        from: src_path.clone(),
+                        to: new_path.clone(),
+                    });
                     browser_clone.reveal_path(&new_path);
                 }
                 Err(err) if err.kind == OpErrorKind::Exists => {
@@ -1059,6 +1129,10 @@ impl WindowState {
                         true,
                         move || match ops::rename_path(&src2, &name2, true) {
                             Ok(new_path) => {
+                                ws2.push_undo(UndoOp::Rename {
+                                    from: src2.clone(),
+                                    to: new_path.clone(),
+                                });
                                 browser2.reveal_path(&new_path);
                             }
                             Err(err) => {
@@ -1332,10 +1406,21 @@ impl WindowState {
                         return;
                     }
                     let n = changes.len();
+                    let moves: Vec<(PathBuf, PathBuf)> = changes
+                        .iter()
+                        .map(|(src, name)| {
+                            let dest = src
+                                .parent()
+                                .map(|parent| parent.join(name))
+                                .unwrap_or_else(|| PathBuf::from(name));
+                            (src.clone(), dest)
+                        })
+                        .collect();
                     match ops::batch_rename(&changes) {
                         Ok(paths) => {
+                            ws.push_undo(UndoOp::BatchRename { moves });
                             ws.toast(&format!(
-                                "Renamed {n} file{}",
+                                "Renamed {n} file{} — Ctrl+Z to undo",
                                 if n == 1 { "" } else { "s" }
                             ));
                             if let Some(first) = paths.first() {
@@ -1728,6 +1813,111 @@ impl WindowState {
                 action: Rc::new(move || w.apply_workspace_named(&name2)),
             });
         }
+        // Applicable user-defined custom actions for the current selection.
+        if let Some(browser) = self.active_browser()
+            && let Some(dir) = browser.local_path()
+        {
+            let paths: Vec<PathBuf> = browser
+                .selected_files()
+                .iter()
+                .filter_map(|f| f.path())
+                .collect();
+            if !paths.is_empty() {
+                let applicable: Vec<UserAction> = self
+                    .user_actions
+                    .borrow()
+                    .iter()
+                    .filter(|action| action.matches(&paths))
+                    .cloned()
+                    .collect();
+                for action in applicable {
+                    let w = self.clone();
+                    let action2 = action.clone();
+                    let paths2 = paths.clone();
+                    let dir2 = dir.clone();
+                    items.push(QuickItem {
+                        title: format!("Run: {}", action.name),
+                        subtitle: action.summary(),
+                        icon: "system-run-symbolic".to_string(),
+                        keywords: "custom action run command".to_string(),
+                        action: Rc::new(move || {
+                            w.run_user_action(action2.clone(), paths2.clone(), dir2.clone())
+                        }),
+                    });
+                }
+            }
+        }
+        push_cmd!(
+            "One-Way Sync to Other Pane…",
+            "Review and copy new/changed files to the opposite pane",
+            "emblem-synchronizing-symbolic",
+            "sync mirror copy verify sha256",
+            |w| w.sync_to_other_pane_dialog()
+        );
+        push_cmd!(
+            "Find Duplicate Files…",
+            "Scan this folder tree by size and SHA-256",
+            "edit-find-symbolic",
+            "duplicates dedupe hash",
+            |w| w.find_duplicates_dialog()
+        );
+        push_cmd!(
+            "Show SHA-256 Checksum…",
+            "Hash the selected file",
+            "text-x-generic-symbolic",
+            "hash checksum sha256 verify",
+            |w| w.checksum_dialog()
+        );
+        push_cmd!(
+            "Flat Recursive View",
+            "List all files below this folder in one list",
+            "view-list-symbolic",
+            "flat recursive tree",
+            |w| {
+                if let Some(b) = w.active_browser() {
+                    let on = !b.flat_active();
+                    b.set_flat_view(on);
+                }
+            }
+        );
+        push_cmd!(
+            "Toggle Vim Navigation",
+            "j/k/h/l, gg/G, /, :, u in the file view",
+            "input-keyboard-symbolic",
+            "vim keys navigation",
+            |w| {
+                let v = !w.vim_enabled();
+                w.set_vim_keys(v);
+            }
+        );
+        push_cmd!(
+            "Custom Actions…",
+            "Add or edit user-defined commands",
+            "system-run-symbolic",
+            "custom actions commands edit",
+            |w| w.customize_actions_dialog()
+        );
+        push_cmd!(
+            "Run Custom Action…",
+            "Run a user-defined command on the selection",
+            "system-run-symbolic",
+            "custom actions run macro",
+            |w| w.open_custom_actions_run_chooser()
+        );
+        push_cmd!(
+            "Customize Keyboard Shortcuts…",
+            "Edit shortcut bindings",
+            "input-keyboard-symbolic",
+            "shortcuts keys customize",
+            |w| w.customize_shortcuts_dialog()
+        );
+        push_cmd!(
+            "Undo Last Action",
+            "Undo rename, batch rename, new folder or Trash (Ctrl+Z)",
+            "edit-undo-symbolic",
+            "undo revert",
+            |w| w.undo_last()
+        );
         push_cmd!(
             "Keyboard Shortcuts",
             "Show all shortcuts",
@@ -2025,6 +2215,1057 @@ impl WindowState {
         }
     }
 
+    pub fn shortcut_matches(
+        &self,
+        action: BindAction,
+        key: gdk::Key,
+        mods: gdk::ModifierType,
+    ) -> bool {
+        self.shortcuts.borrow().matches(action, key, mods)
+    }
+
+    pub fn shortcut_action(&self, key: gdk::Key, mods: gdk::ModifierType) -> Option<BindAction> {
+        self.shortcuts.borrow().action_for(key, mods)
+    }
+
+    fn handle_shortcut(self: &Rc<Self>, action: BindAction) -> bool {
+        match action {
+            BindAction::EditLocation => self.active_pane().focus_location_entry(),
+            BindAction::Filter => self.active_pane().focus_filter_entry(),
+            BindAction::SearchContents => {
+                if let Some(b) = self.active_browser() {
+                    b.enter_content_search();
+                }
+            }
+            BindAction::JumpFolder => self.open_jump_folder(),
+            BindAction::CommandPalette => self.open_command_palette(),
+            BindAction::Reload => {
+                if let Some(b) = self.active_browser() {
+                    b.reload_or_remount();
+                }
+            }
+            BindAction::NewTab => self.active_pane().new_tab_home(),
+            BindAction::CloseTab => self.active_pane().close_active_tab(),
+            BindAction::ToggleHidden => {
+                let value = !self.settings.borrow().show_hidden;
+                self.set_show_hidden(value);
+            }
+            BindAction::Bookmark => self.toggle_bookmark_active(),
+            BindAction::NewFolder => self.new_folder_dialog(),
+            BindAction::Quit => self.save_quit(),
+            BindAction::BatchRename => self.batch_rename_dialog(),
+            BindAction::SyncFolder => self.sync_to_other_pane_dialog(),
+            BindAction::FindDuplicates => self.find_duplicates_dialog(),
+            BindAction::FlatView => {
+                if let Some(b) = self.active_browser() {
+                    let on = !b.flat_active();
+                    b.set_flat_view(on);
+                }
+            }
+            BindAction::CustomActions => self.open_custom_actions_run_chooser(),
+            BindAction::Undo => self.undo_last(),
+        }
+        true
+    }
+
+    pub fn vim_enabled(&self) -> bool {
+        self.settings.borrow().vim_keys
+    }
+
+    pub fn set_vim_keys(self: &Rc<Self>, on: bool) {
+        if self.settings.borrow().vim_keys == on {
+            self.update_actions();
+            return;
+        }
+        self.settings.borrow_mut().vim_keys = on;
+        self.save_settings();
+        self.toast(if on {
+            "Vim navigation on — j/k/h/l, gg/G, / filter, : palette, u undo"
+        } else {
+            "Vim navigation off — typing filters again"
+        });
+        if let Some(b) = self.active_browser() {
+            b.focus_view();
+        }
+        self.update_actions();
+    }
+
+    fn handle_vim_key(self: &Rc<Self>, ch: char) {
+        let Some(cmd) = keys::vim_command(ch) else {
+            if ch != 'g' {
+                self.vim_last_g.set(None);
+            }
+            return;
+        };
+        if ch != 'g' {
+            self.vim_last_g.set(None);
+        }
+        match cmd {
+            VimCmd::FirstKey => {
+                let recent = self
+                    .vim_last_g
+                    .get()
+                    .map(|stamp| stamp.elapsed() < Duration::from_millis(900))
+                    .unwrap_or(false);
+                if recent {
+                    if let Some(b) = self.active_browser() {
+                        b.select_first();
+                    }
+                    self.vim_last_g.set(None);
+                } else {
+                    self.vim_last_g.set(Some(Instant::now()));
+                }
+            }
+            VimCmd::Down => {
+                if let Some(b) = self.active_browser() {
+                    b.move_selection(1);
+                }
+            }
+            VimCmd::Up => {
+                if let Some(b) = self.active_browser() {
+                    b.move_selection(-1);
+                }
+            }
+            VimCmd::Parent => {
+                if let Some(b) = self.active_browser() {
+                    b.go_up();
+                }
+            }
+            VimCmd::Open => {
+                if let Some(b) = self.active_browser() {
+                    b.activate_selected();
+                }
+            }
+            VimCmd::Last => {
+                if let Some(b) = self.active_browser() {
+                    b.select_last();
+                }
+            }
+            VimCmd::Filter => self.active_pane().focus_filter_entry(),
+            VimCmd::Palette => self.open_command_palette(),
+            VimCmd::Undo => self.undo_last(),
+        }
+    }
+
+    pub fn push_undo(&self, op: UndoOp) {
+        let mut stack = self.undo_stack.borrow_mut();
+        stack.push(op);
+        if stack.len() > 30 {
+            stack.remove(0);
+        }
+        drop(stack);
+        self.update_actions();
+    }
+
+    pub fn undo_last(self: &Rc<Self>) {
+        let op = { self.undo_stack.borrow_mut().pop() };
+        let Some(op) = op else {
+            self.toast("Nothing to undo");
+            return;
+        };
+        match op.undo() {
+            Ok(()) => {
+                self.toast(&format!("Undid: {}", op.description()));
+                self.refresh_after_fs_change();
+            }
+            Err(err) => {
+                self.error_dialog("Couldn't Undo", &format!("{}: {err}", op.description()));
+                self.undo_stack.borrow_mut().push(op);
+            }
+        }
+        self.update_actions();
+    }
+
+    fn refresh_after_fs_change(&self) {
+        self.pane(0).reload_all();
+        self.pane(1).reload_all();
+        if let Some(b) = self.active_browser() {
+            b.focus_view();
+        }
+    }
+
+    pub fn sync_to_other_pane_dialog(self: &Rc<Self>) {
+        let Some(src_browser) = self.active_browser() else {
+            return;
+        };
+        let Some(src) = src_browser.local_path() else {
+            self.toast("Sync works with local folders only");
+            return;
+        };
+        if !self.settings.borrow().tandem {
+            self.toast("One-way sync needs two panes — turn Tandem on first");
+            return;
+        }
+        let other = self.pane(1 - self.active_pane.get().min(1));
+        let Some(dst_browser) = other.active_browser() else {
+            return;
+        };
+        let Some(dst) = dst_browser.local_path() else {
+            self.toast("The other pane must show a local folder");
+            return;
+        };
+        if src == dst {
+            self.toast("Source and destination are the same folder");
+            return;
+        }
+        let plan = match sync::plan_sync(&src, &dst) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.error_dialog("Couldn't Plan Sync", &err.to_string());
+                return;
+            }
+        };
+        let changes = plan.changes();
+        let conflicts = plan.conflicts();
+        let summary_text = format!(
+            "{changes} new/updated · {} unchanged · {conflicts} conflict{} (skipped)",
+            plan.unchanged(),
+            if conflicts == 1 { "" } else { "s" }
+        );
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_margin_top(4);
+        let summary = gtk::Label::new(Some(&summary_text));
+        summary.set_xalign(0.0);
+        summary.add_css_class("heading");
+        content.append(&summary);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_min_content_height(180);
+        scroll.set_max_content_height(280);
+        scroll.set_propagate_natural_height(true);
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("sync-list");
+        for (i, item) in plan.items.iter().enumerate() {
+            if i >= 300 {
+                break;
+            }
+            let row = gtk::ListBoxRow::new();
+            row.set_activatable(false);
+            row.set_selectable(false);
+            let boxh = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            boxh.set_margin_top(3);
+            boxh.set_margin_bottom(3);
+            boxh.set_margin_start(8);
+            boxh.set_margin_end(8);
+            let (tag, css) = match item.kind {
+                sync::SyncKind::New => ("NEW", "sync-new"),
+                sync::SyncKind::Updated => ("UPDATE", "sync-update"),
+                sync::SyncKind::TypeConflict => ("CONFLICT", "sync-conflict"),
+                sync::SyncKind::Unchanged => ("SAME", "sync-same"),
+            };
+            let tag_label = gtk::Label::new(Some(tag));
+            tag_label.add_css_class("caption");
+            tag_label.add_css_class(css);
+            tag_label.set_width_chars(8);
+            let rel = gtk::Label::new(Some(&item.relative.to_string_lossy()));
+            rel.set_xalign(0.0);
+            rel.set_hexpand(true);
+            rel.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            let note = gtk::Label::new(Some(&item.note));
+            note.add_css_class("dim-label");
+            note.add_css_class("caption");
+            note.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            boxh.append(&tag_label);
+            boxh.append(&rel);
+            if !item.note.is_empty() {
+                boxh.append(&note);
+            }
+            row.set_child(Some(&boxh));
+            list.append(&row);
+        }
+        if plan.items.len() > 300 {
+            let more = gtk::Label::new(Some(&format!(
+                "… and {} more items",
+                plan.items.len() - 300
+            )));
+            more.add_css_class("dim-label");
+            more.add_css_class("caption");
+            content.append(&more);
+        }
+        scroll.set_child(Some(&list));
+        content.append(&scroll);
+        let dialog = libadwaita::AlertDialog::builder()
+            .heading("One-Way Folder Sync")
+            .body(format!(
+                "Copy new and changed files from “{}” → “{}”. Destination-only files are left untouched. Conflicts and every action are listed below for review.",
+                src_browser.display_name(),
+                dst_browser.display_name()
+            ))
+            .extra_child(&content)
+            .prefer_wide_layout(true)
+            .build();
+        let sync_label = if changes == 0 {
+            "_Sync".to_string()
+        } else if changes == 1 {
+            "_Sync 1 File".to_string()
+        } else {
+            format!("_Sync {changes} Files")
+        };
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("sync", &sync_label);
+        dialog.set_response_appearance("sync", libadwaita::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("sync"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_enabled("sync", changes > 0);
+        let ws = self.clone();
+        let src_b = src_browser.clone();
+        let dst_b = dst_browser.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() == "sync" {
+                    ws.run_sync_plan(plan.clone(), src_b.clone(), dst_b.clone());
+                }
+            },
+        );
+    }
+
+    fn run_sync_plan(
+        self: &Rc<Self>,
+        plan: sync::SyncPlan,
+        src_browser: Rc<Browser>,
+        dst_browser: Rc<Browser>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let report = sync::apply_sync(&plan);
+            let _ = tx.send(report);
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some(ws) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            match rx.try_recv() {
+                Ok(report) => {
+                    if report.ok() {
+                        let links = if report.links > 0 {
+                            format!(
+                                ", {} symlink{}",
+                                report.links,
+                                if report.links == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            String::new()
+                        };
+                        ws.toast(&format!(
+                            "Sync complete: {} copied, {} verified by SHA-256{}",
+                            report.copied, report.verified, links
+                        ));
+                    } else {
+                        ws.error_dialog("Sync Finished With Errors", &report.errors.join("\n"));
+                    }
+                    src_browser.reload_or_remount();
+                    dst_browser.reload_or_remount();
+                    ws.update_actions();
+                    glib::ControlFlow::Break
+                }
+                Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(TryRecvError::Disconnected) => {
+                    ws.error_dialog("Sync Failed", "The sync worker stopped unexpectedly.");
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    pub fn find_duplicates_dialog(self: &Rc<Self>) {
+        let Some(browser) = self.active_browser() else {
+            return;
+        };
+        let Some(dir) = browser.local_path() else {
+            self.toast("Duplicate detection works in local folders only");
+            return;
+        };
+        self.toast("Scanning for duplicate files by size and SHA-256…");
+        let (tx, rx) = mpsc::channel();
+        let scan_dir = dir.clone();
+        std::thread::spawn(move || {
+            let result = dupes::find_duplicates(&scan_dir);
+            let _ = tx.send(result);
+        });
+        let weak = Rc::downgrade(self);
+        let dir_display = dir.clone();
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some(ws) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            match rx.try_recv() {
+                Ok(Ok(groups)) => {
+                    ws.show_duplicates_dialog(dir_display.clone(), groups);
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    ws.error_dialog("Duplicate Scan Failed", &err.to_string());
+                    glib::ControlFlow::Break
+                }
+                Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(TryRecvError::Disconnected) => {
+                    ws.error_dialog(
+                        "Duplicate Scan Failed",
+                        "The scan worker stopped unexpectedly.",
+                    );
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn show_duplicates_dialog(self: &Rc<Self>, dir: PathBuf, groups: Vec<DupGroup>) {
+        if groups.is_empty() {
+            self.toast("No duplicate files found");
+            return;
+        }
+        let total_files: usize = groups.iter().map(|group| group.files.len()).sum();
+        let removals = dupes::duplicates_to_remove(&groups);
+        let reclaim = dupes::reclaimable_bytes(&groups);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_margin_top(4);
+        let summary = gtk::Label::new(Some(&format!(
+            "{} group{} · {} files · {} reclaimable. The first copy of each group is kept; the rest move to Trash.",
+            groups.len(),
+            if groups.len() == 1 { "" } else { "s" },
+            total_files,
+            format::human_size(reclaim)
+        )));
+        summary.set_xalign(0.0);
+        summary.set_wrap(true);
+        summary.add_css_class("heading");
+        content.append(&summary);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_min_content_height(180);
+        scroll.set_max_content_height(280);
+        scroll.set_propagate_natural_height(true);
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("dupes-list");
+        for group in groups.iter().take(60) {
+            let header = gtk::ListBoxRow::new();
+            header.set_activatable(false);
+            header.set_selectable(false);
+            let label = gtk::Label::new(Some(&format!(
+                "{} copies · {} · SHA-256 {}…",
+                group.files.len(),
+                format::human_size(group.size),
+                &group.sha256[..12]
+            )));
+            label.set_xalign(0.0);
+            label.add_css_class("caption");
+            label.add_css_class("heading");
+            label.set_margin_top(6);
+            label.set_margin_start(8);
+            label.set_margin_end(8);
+            header.set_child(Some(&label));
+            list.append(&header);
+            for (i, path) in group.files.iter().enumerate() {
+                let row = gtk::ListBoxRow::new();
+                row.set_activatable(false);
+                row.set_selectable(false);
+                let boxh = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                boxh.set_margin_top(2);
+                boxh.set_margin_bottom(2);
+                boxh.set_margin_start(8);
+                boxh.set_margin_end(8);
+                let tag = gtk::Label::new(Some(if i == 0 { "KEEP" } else { "TRASH" }));
+                tag.add_css_class("caption");
+                tag.set_width_chars(6);
+                if i == 0 {
+                    tag.add_css_class("sync-same");
+                } else {
+                    tag.add_css_class("sync-conflict");
+                }
+                let rel = path.strip_prefix(&dir).unwrap_or(path);
+                let name = gtk::Label::new(Some(&rel.to_string_lossy()));
+                name.set_xalign(0.0);
+                name.set_hexpand(true);
+                name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                boxh.append(&tag);
+                boxh.append(&name);
+                row.set_child(Some(&boxh));
+                row.set_tooltip_text(Some(&path.to_string_lossy()));
+                list.append(&row);
+            }
+        }
+        scroll.set_child(Some(&list));
+        content.append(&scroll);
+        if groups.len() > 60 {
+            let more = gtk::Label::new(Some(&format!("… and {} more groups", groups.len() - 60)));
+            more.add_css_class("dim-label");
+            more.add_css_class("caption");
+            content.append(&more);
+        }
+        let dialog = libadwaita::AlertDialog::builder()
+            .heading("Duplicate Files")
+            .body(format!(
+                "Files with identical size and SHA-256 in “{}”. Review the groups below before moving duplicates to Trash.",
+                format::shorten_home(&dir)
+            ))
+            .extra_child(&content)
+            .prefer_wide_layout(true)
+            .build();
+        let trash_label = format!("_Move {} to Trash", removals.len());
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("trash", &trash_label);
+        dialog.set_response_appearance("trash", libadwaita::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let ws = self.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() == "trash" {
+                    ws.trash_duplicates(removals);
+                }
+            },
+        );
+    }
+
+    fn trash_duplicates(self: &Rc<Self>, paths: Vec<PathBuf>) {
+        let mut trashed: Vec<PathBuf> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for path in paths {
+            match ops::trash_path(&path) {
+                Ok(()) => trashed.push(path),
+                Err(err) => errors.push(err.message),
+            }
+        }
+        if !trashed.is_empty() {
+            let n = trashed.len();
+            self.push_undo(UndoOp::Trash { originals: trashed });
+            self.toast(&format!(
+                "Moved {n} duplicate{} to Trash — Ctrl+Z to undo",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if !errors.is_empty() {
+            self.error_dialog("Couldn't Move Duplicates to Trash", &errors.join("\n"));
+        }
+        for pane in [self.pane(0), self.pane(1)] {
+            pane.reload_all();
+        }
+        self.update_actions();
+    }
+
+    pub fn checksum_dialog(self: &Rc<Self>) {
+        let Some(browser) = self.active_browser() else {
+            return;
+        };
+        let infos = browser.selected_infos();
+        if infos.len() != 1 {
+            self.toast("Select one file to checksum");
+            return;
+        }
+        let info = &infos[0];
+        if info.file_type() == gio::FileType::Directory {
+            self.toast("Select a file, not a folder");
+            return;
+        }
+        let Some(file) = browser.file_for_info(info) else {
+            return;
+        };
+        let Some(path) = file.path() else {
+            self.toast("Checksums work for local files only");
+            return;
+        };
+        let name = info.display_name().to_string();
+        let size = format::file_size(info);
+        self.toast(&format!("Computing SHA-256 of “{name}”…"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::hash::sha256_file(&path);
+            let _ = tx.send(result);
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(40), move || {
+            let Some(ws) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            match rx.try_recv() {
+                Ok(Ok(hash)) => {
+                    ws.show_hash_dialog(&name, size, &hash);
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    ws.error_dialog("Couldn't Compute Checksum", &err.to_string());
+                    glib::ControlFlow::Break
+                }
+                Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(TryRecvError::Disconnected) => {
+                    ws.error_dialog(
+                        "Couldn't Compute Checksum",
+                        "The hashing worker stopped unexpectedly.",
+                    );
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn show_hash_dialog(&self, name: &str, size: u64, hash: &str) {
+        let entry = gtk::Entry::new();
+        entry.set_text(hash);
+        entry.set_editable(false);
+        entry.set_can_focus(true);
+        entry.set_hexpand(true);
+        entry.add_css_class("monospace");
+        let dialog = libadwaita::AlertDialog::builder()
+            .heading("SHA-256 Checksum")
+            .body(format!("“{name}” · {}", format::human_size(size)))
+            .extra_child(&entry)
+            .build();
+        dialog.add_response("close", "_Close");
+        dialog.set_default_response(Some("close"));
+        dialog.set_close_response("close");
+        dialog.set_focus(Some(&entry));
+        let entry_clone = entry.clone();
+        let _ = entry_clone;
+        dialog.choose(Some(&self.window), None::<&gio::Cancellable>, |_| {});
+    }
+
+    pub fn customize_actions_dialog(self: &Rc<Self>) {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_margin_top(4);
+        let hint = gtk::Label::new(Some(
+            "Tokens in arguments: %f first file, %F all files (one arg each), %d current folder. Extensions: comma-separated (e.g. png, jpg); empty = any file. Actions appear in the command palette and Run Custom Action… for matching selections.",
+        ));
+        hint.set_wrap(true);
+        hint.set_xalign(0.0);
+        hint.add_css_class("dim-label");
+        hint.add_css_class("caption");
+        content.append(&hint);
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.add_css_class("actions-list");
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_min_content_height(220);
+        scroll.set_max_content_height(320);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&list));
+        content.append(&scroll);
+        let add_btn = gtk::Button::with_label("Add Action");
+        add_btn.add_css_class("flat");
+        add_btn.set_halign(gtk::Align::Start);
+        content.append(&add_btn);
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.0);
+        status.set_wrap(true);
+        status.add_css_class("caption");
+        status.add_css_class("dim-label");
+        content.append(&status);
+        let dialog = libadwaita::AlertDialog::builder()
+            .heading("Custom Actions")
+            .body("Define commands shown in the command palette and in Run Custom Action… for the active selection.")
+            .extra_child(&content)
+            .prefer_wide_layout(true)
+            .build();
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("save", "_Save");
+        dialog.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+
+        struct ActionRowWidgets {
+            name: gtk::Entry,
+            command: gtk::Entry,
+            args: gtk::Entry,
+            exts: gtk::Entry,
+            dirs: gtk::CheckButton,
+            widget: gtk::ListBoxRow,
+        }
+        fn collect_action(row: &ActionRowWidgets) -> UserAction {
+            UserAction {
+                name: row.name.text().trim().to_string(),
+                command: row.command.text().trim().to_string(),
+                args: row
+                    .args
+                    .text()
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect(),
+                extensions: row
+                    .exts
+                    .text()
+                    .split(',')
+                    .map(|s| s.trim().trim_start_matches('.').to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                directories_only: row.dirs.is_active(),
+            }
+        }
+        let rows: Rc<RefCell<Vec<ActionRowWidgets>>> = Rc::new(RefCell::new(Vec::new()));
+        let refresh: Rc<dyn Fn()> = {
+            let rows = rows.clone();
+            let dialog = dialog.clone();
+            let status = status.clone();
+            Rc::new(move || {
+                let mut actions_out: Vec<UserAction> = Vec::new();
+                for row in rows.borrow().iter() {
+                    let action = collect_action(row);
+                    if action.name.is_empty()
+                        && action.command.is_empty()
+                        && row.args.text().trim().is_empty()
+                    {
+                        continue;
+                    }
+                    actions_out.push(action);
+                }
+                match actions::validate_actions(&actions_out) {
+                    Ok(()) => {
+                        dialog.set_response_enabled("save", true);
+                        status.remove_css_class("error");
+                        status.set_text(&format!(
+                            "{} action{} defined",
+                            actions_out.len(),
+                            if actions_out.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                    Err(err) => {
+                        dialog.set_response_enabled("save", false);
+                        status.add_css_class("error");
+                        status.set_text(&err);
+                    }
+                }
+            })
+        };
+        let add_row: Rc<dyn Fn(UserAction)> = {
+            let rows = rows.clone();
+            let refresh = refresh.clone();
+            let list = list.clone();
+            Rc::new(move |preset: UserAction| {
+                let row_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                row_box.set_margin_top(6);
+                row_box.set_margin_bottom(6);
+                row_box.set_margin_start(8);
+                row_box.set_margin_end(8);
+                let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let name = gtk::Entry::new();
+                name.set_placeholder_text(Some("Name (e.g. Open in Blender)"));
+                name.set_hexpand(true);
+                name.set_text(&preset.name);
+                let command = gtk::Entry::new();
+                command.set_placeholder_text(Some("Command (e.g. blender)"));
+                command.set_hexpand(true);
+                command.set_text(&preset.command);
+                let remove = gtk::Button::with_label("Remove");
+                remove.add_css_class("flat");
+                top.append(&name);
+                top.append(&command);
+                top.append(&remove);
+                row_box.append(&top);
+                let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let args = gtk::Entry::new();
+                args.set_placeholder_text(Some("Arguments: %F  or  -c %f"));
+                args.set_hexpand(true);
+                args.set_text(&preset.args.join(" "));
+                let exts = gtk::Entry::new();
+                exts.set_placeholder_text(Some("Extensions: png, jpg"));
+                exts.set_width_chars(16);
+                exts.set_text(&preset.extensions.join(", "));
+                let dirs = gtk::CheckButton::with_label("Folders only");
+                dirs.set_active(preset.directories_only);
+                bottom.append(&args);
+                bottom.append(&exts);
+                bottom.append(&dirs);
+                row_box.append(&bottom);
+                let widget = gtk::ListBoxRow::new();
+                widget.set_activatable(false);
+                widget.set_selectable(false);
+                widget.set_child(Some(&row_box));
+                rows.borrow_mut().push(ActionRowWidgets {
+                    name: name.clone(),
+                    command: command.clone(),
+                    args: args.clone(),
+                    exts: exts.clone(),
+                    dirs: dirs.clone(),
+                    widget: widget.clone(),
+                });
+                list.append(&widget);
+                for entry in [&name, &command, &args, &exts] {
+                    let refresh = refresh.clone();
+                    entry.connect_changed(move |_| refresh());
+                }
+                {
+                    let refresh = refresh.clone();
+                    dirs.connect_toggled(move |_| refresh());
+                }
+                {
+                    let rows = rows.clone();
+                    let list = list.clone();
+                    let refresh = refresh.clone();
+                    let widget = widget.clone();
+                    remove.connect_clicked(move |_| {
+                        rows.borrow_mut()
+                            .retain(|row| row.widget.as_ptr() != widget.as_ptr());
+                        list.remove(&widget);
+                        refresh();
+                    });
+                }
+                refresh();
+            })
+        };
+        let existing = self.user_actions.borrow().clone();
+        for action in existing {
+            add_row(action);
+        }
+        {
+            let add_row = add_row.clone();
+            add_btn.connect_clicked(move |_| {
+                add_row(UserAction {
+                    name: String::new(),
+                    command: String::new(),
+                    args: Vec::new(),
+                    extensions: Vec::new(),
+                    directories_only: false,
+                });
+            });
+        }
+        refresh();
+        let ws = self.clone();
+        let rows_save = rows.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() != "save" {
+                    return;
+                }
+                let mut actions_out: Vec<UserAction> = Vec::new();
+                for row in rows_save.borrow().iter() {
+                    let action = collect_action(row);
+                    if action.name.is_empty()
+                        && action.command.is_empty()
+                        && row.args.text().trim().is_empty()
+                    {
+                        continue;
+                    }
+                    actions_out.push(action);
+                }
+                if let Err(err) = actions::validate_actions(&actions_out) {
+                    ws.error_dialog("Invalid Custom Actions", &err);
+                    return;
+                }
+                match actions::save_actions(&actions_out) {
+                    Ok(()) => {
+                        let n = actions_out.len();
+                        ws.user_actions.replace(actions_out);
+                        ws.toast(&format!(
+                            "Saved {n} custom action{}",
+                            if n == 1 { "" } else { "s" }
+                        ));
+                        ws.update_actions();
+                    }
+                    Err(err) => ws.error_dialog("Couldn't Save Custom Actions", &err.to_string()),
+                }
+            },
+        );
+    }
+
+    pub fn open_custom_actions_run_chooser(self: &Rc<Self>) {
+        let Some(browser) = self.active_browser() else {
+            return;
+        };
+        let Some(dir) = browser.local_path() else {
+            self.toast("Custom actions work in local folders only");
+            return;
+        };
+        let paths: Vec<PathBuf> = browser
+            .selected_files()
+            .iter()
+            .filter_map(|file| file.path())
+            .collect();
+        if paths.is_empty() {
+            self.toast("Select files first");
+            return;
+        }
+        let applicable: Vec<UserAction> = self
+            .user_actions
+            .borrow()
+            .iter()
+            .filter(|action| action.matches(&paths))
+            .cloned()
+            .collect();
+        if applicable.is_empty() {
+            self.toast("No custom action matches the selection — add one with Custom Actions…");
+            return;
+        }
+        let Some(q) = self.quickjump.get().cloned() else {
+            return;
+        };
+        let items: Vec<QuickItem> = applicable
+            .into_iter()
+            .map(|action| {
+                let ws = self.clone();
+                let name = action.name.clone();
+                let subtitle = action.summary();
+                let paths2 = paths.clone();
+                let dir2 = dir.clone();
+                let action2 = action.clone();
+                QuickItem {
+                    title: format!("Run: {name}"),
+                    subtitle,
+                    icon: "system-run-symbolic".to_string(),
+                    keywords: "custom action run command".to_string(),
+                    action: Rc::new(move || {
+                        ws.run_user_action(action2.clone(), paths2.clone(), dir2.clone())
+                    }),
+                }
+            })
+            .collect();
+        q.open(items, "Run custom action…");
+    }
+
+    pub fn run_user_action(self: &Rc<Self>, action: UserAction, paths: Vec<PathBuf>, dir: PathBuf) {
+        let args = action.expand_args(&paths, &dir);
+        match std::process::Command::new(&action.command)
+            .args(&args)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => self.toast(&format!("Started “{}”", action.name)),
+            Err(err) => self.error_dialog(
+                "Couldn't Run Custom Action",
+                &format!("“{}”: {err}", action.name),
+            ),
+        }
+    }
+
+    pub fn customize_shortcuts_dialog(self: &Rc<Self>) {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.set_margin_top(4);
+        let hint = gtk::Label::new(Some(
+            "Use Ctrl, Shift, Alt or Super plus a key (e.g. Ctrl+Shift+F, F2, Alt+Left). An action with a default keeps a binding; leave empty only unbound actions. Duplicates are rejected.",
+        ));
+        hint.set_wrap(true);
+        hint.set_xalign(0.0);
+        hint.add_css_class("dim-label");
+        hint.add_css_class("caption");
+        content.append(&hint);
+        let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_min_content_height(260);
+        scroll.set_max_content_height(420);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&list_box));
+        content.append(&scroll);
+        let status = gtk::Label::new(None);
+        status.set_xalign(0.0);
+        status.set_wrap(true);
+        status.add_css_class("caption");
+        status.add_css_class("dim-label");
+        content.append(&status);
+        let dialog = libadwaita::AlertDialog::builder()
+            .heading("Keyboard Shortcuts")
+            .body("Customize bindings stored in shortcuts.json.")
+            .extra_child(&content)
+            .prefer_wide_layout(true)
+            .build();
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("save", "_Save");
+        dialog.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("save"));
+        dialog.set_close_response("cancel");
+
+        let cfg = self.shortcuts.borrow().clone();
+        let entries: Rc<RefCell<Vec<(BindAction, gtk::Entry)>>> = Rc::new(RefCell::new(Vec::new()));
+        let build_candidate = {
+            let entries = entries.clone();
+            move || -> Result<ShortcutsConfig, String> {
+                let mut candidate = ShortcutsConfig::default();
+                for (action, entry) in entries.borrow().iter() {
+                    let text = entry.text().trim().to_string();
+                    if text.is_empty() && !action.default_accel().is_empty() {
+                        return Err(format!(
+                            "{} needs an accelerator (press Default to restore it)",
+                            action.label()
+                        ));
+                    }
+                    candidate.set(*action, &text);
+                }
+                candidate.validate()?;
+                Ok(candidate)
+            }
+        };
+        let build_candidate = Rc::new(build_candidate);
+        let refresh: Rc<dyn Fn()> = {
+            let dialog = dialog.clone();
+            let status = status.clone();
+            let build_candidate = build_candidate.clone();
+            Rc::new(move || match build_candidate() {
+                Ok(candidate) => {
+                    dialog.set_response_enabled("save", true);
+                    status.remove_css_class("error");
+                    let custom = candidate.bindings.len();
+                    status.set_text(&format!(
+                        "{custom} custom binding{}",
+                        if custom == 1 { "" } else { "s" }
+                    ));
+                }
+                Err(err) => {
+                    dialog.set_response_enabled("save", false);
+                    status.add_css_class("error");
+                    status.set_text(&err);
+                }
+            })
+        };
+        for action in BindAction::ALL {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let label = gtk::Label::new(Some(action.label()));
+            label.set_xalign(0.0);
+            label.set_hexpand(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let entry = gtk::Entry::new();
+            entry.set_width_chars(18);
+            entry.set_text(&cfg.accel_for(*action));
+            entry.set_placeholder_text(Some("unbound"));
+            let reset = gtk::Button::with_label("Default");
+            reset.add_css_class("flat");
+            let default_accel = action.default_accel().to_string();
+            {
+                let entry = entry.clone();
+                reset.connect_clicked(move |_| entry.set_text(&default_accel));
+            }
+            row.append(&label);
+            row.append(&entry);
+            row.append(&reset);
+            list_box.append(&row);
+            entries.borrow_mut().push((*action, entry.clone()));
+            let refresh_cb = refresh.clone();
+            entry.connect_changed(move |_| refresh_cb());
+        }
+        refresh();
+        let ws = self.clone();
+        let build_candidate = build_candidate.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() != "save" {
+                    return;
+                }
+                let Ok(candidate) = build_candidate() else {
+                    return;
+                };
+                match candidate.save() {
+                    Ok(()) => {
+                        ws.shortcuts.replace(candidate);
+                        ws.toast("Keyboard shortcuts saved");
+                        ws.update_actions();
+                    }
+                    Err(err) => ws.error_dialog("Couldn't Save Shortcuts", &err.to_string()),
+                }
+            },
+        );
+    }
+
     pub fn record_recent(&self, file: &gio::File) {
         if let Some(path) = file.path()
             && path.is_dir()
@@ -2099,7 +3340,26 @@ impl WindowState {
         if paths.is_empty() {
             return;
         }
-        self.transfer().start_trash(paths);
+        let mut trashed: Vec<PathBuf> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for path in paths {
+            match ops::trash_path(&path) {
+                Ok(()) => trashed.push(path),
+                Err(err) => errors.push(err.message),
+            }
+        }
+        if !trashed.is_empty() {
+            let n = trashed.len();
+            self.push_undo(UndoOp::Trash { originals: trashed });
+            self.toast(&format!(
+                "Moved {n} item{} to Trash — Ctrl+Z to undo",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if !errors.is_empty() {
+            self.error_dialog("Couldn't Move to Trash", &errors.join("\n"));
+        }
+        self.update_actions();
     }
 
     fn transfer_selection(self: &Rc<Self>, kind: OpKind) {
@@ -2212,7 +3472,7 @@ fn handle_key(
                 ws.active_pane().submit_location_entry();
                 return glib::Propagation::Stop;
             }
-            if ctrl && lower == Some('l') {
+            if ws.shortcut_matches(BindAction::EditLocation, key, mods) {
                 ws.active_pane().focus_location_entry_select_all();
                 return glib::Propagation::Stop;
             }
@@ -2227,72 +3487,25 @@ fn handle_key(
                 ws.active_pane().filter_entry_activate();
                 return glib::Propagation::Stop;
             }
-            if ctrl && lower == Some('l') {
+            if ws.shortcut_matches(BindAction::EditLocation, key, mods) {
                 ws.active_pane().focus_location_entry();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         }
         FocusCtx::FileView => {
-            if ctrl && !alt {
+            if !alt
+                && let Some(action) = ws.shortcut_action(key, mods)
+                && ws.handle_shortcut(action)
+            {
+                return glib::Propagation::Stop;
+            }
+            if ctrl && !alt && !shift {
                 match lower {
-                    Some('l') if shift => {
-                        ws.open_jump_folder();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('f') if shift => {
-                        if let Some(b) = ws.active_browser() {
-                            b.enter_content_search();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('p') if shift => {
-                        ws.open_command_palette();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('r') => {
-                        if let Some(b) = ws.active_browser() {
-                            b.reload_or_remount();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('l') => {
-                        ws.active_pane().focus_location_entry();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('t') => {
-                        ws.active_pane().new_tab_home();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('w') => {
-                        ws.active_pane().close_active_tab();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('h') => {
-                        let new_value = !ws.settings.borrow().show_hidden;
-                        ws.set_show_hidden(new_value);
-                        return glib::Propagation::Stop;
-                    }
-                    Some('d') => {
-                        ws.toggle_bookmark_active();
-                        return glib::Propagation::Stop;
-                    }
                     Some('a') => {
                         if let Some(b) = ws.active_browser() {
                             b.select_all();
                         }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('f') => {
-                        ws.active_pane().focus_filter_entry();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('n') if shift => {
-                        ws.new_folder_dialog();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('q') => {
-                        ws.save_quit();
                         return glib::Propagation::Stop;
                     }
                     Some('1') => {
@@ -2405,7 +3618,9 @@ fn handle_key(
                 && let Some(c) = ch
                 && !c.is_control()
             {
-                if let Some(b) = ws.active_browser() {
+                if ws.vim_enabled() {
+                    ws.handle_vim_key(c);
+                } else if let Some(b) = ws.active_browser() {
                     b.type_char(c);
                 }
                 return glib::Propagation::Stop;
@@ -2420,59 +3635,24 @@ fn handle_key(
                 && !ctrl
                 && !alt
                 && let Some(b) = ws.active_browser()
-                && b.search_active()
             {
-                b.exit_search();
-                return glib::Propagation::Stop;
+                if b.search_active() {
+                    b.exit_search();
+                    return glib::Propagation::Stop;
+                }
+                if b.flat_active() {
+                    b.exit_flat_view();
+                    return glib::Propagation::Stop;
+                }
             }
             if key == gdk::Key::F8 && !ctrl && !alt {
                 ws.toggle_tandem();
                 return glib::Propagation::Stop;
             }
-            if ctrl && !alt {
-                match lower {
-                    Some('l') if shift => {
-                        ws.open_jump_folder();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('f') if shift => {
-                        if let Some(b) = ws.active_browser() {
-                            b.enter_content_search();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('p') if shift => {
-                        ws.open_command_palette();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('r') => {
-                        if let Some(b) = ws.active_browser() {
-                            b.reload_or_remount();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('l') => {
-                        ws.active_pane().focus_location_entry();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('t') => {
-                        ws.active_pane().new_tab_home();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('w') => {
-                        ws.active_pane().close_active_tab();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('q') => {
-                        ws.save_quit();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('f') => {
-                        ws.active_pane().focus_filter_entry();
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
+            if let Some(action) = ws.shortcut_action(key, mods)
+                && ws.handle_shortcut(action)
+            {
+                return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         }

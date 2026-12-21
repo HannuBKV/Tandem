@@ -5,6 +5,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use gio::prelude::*;
 use gtk::glib;
@@ -12,7 +14,10 @@ use gtk4 as gtk;
 use libadwaita::prelude::*;
 
 use crate::filter::{SortEntry, SortKey, SortSpec, cmp_entries, matches_filter};
+use crate::flat::FlatEntry;
+use crate::flat_ui::FlatPage;
 use crate::format::{self, Crumb};
+use crate::gitstatus::{self, GitMark, GitStatus};
 use crate::location::LocationTarget;
 use crate::preview::PreviewPanel;
 use crate::search::SearchMatch;
@@ -57,11 +62,14 @@ struct BrowserState {
     manual_error: Option<String>,
 }
 
+type GitStatusMsg = (u64, Option<GitStatus>);
+
 pub struct Browser {
     pub root: gtk::Overlay,
     pub stack: gtk::Stack,
     pub preview: Rc<PreviewPanel>,
     pub search: ContentSearch,
+    pub flat: FlatPage,
     window: Rc<WindowState>,
     pane_index: usize,
     state: Rc<RefCell<BrowserState>>,
@@ -83,6 +91,11 @@ pub struct Browser {
     page: RefCell<Option<libadwaita::TabPage>>,
     mirroring: Cell<bool>,
     error_buttons: RefCell<Option<(gtk::Button, gtk::Button, gtk::Button)>>,
+    git_marks: Rc<RefCell<HashMap<String, GitMark>>>,
+    git_meta: Rc<RefCell<Option<(String, usize)>>>,
+    git_generation: Cell<u64>,
+    git_pending: RefCell<Option<Receiver<GitStatusMsg>>>,
+    git_polling: Cell<bool>,
 }
 
 fn make_filter_func(state: Rc<RefCell<FilterState>>) -> impl Fn(&glib::Object) -> bool + 'static {
@@ -173,7 +186,9 @@ fn attach_context_gesture(
     row.add_controller(gesture);
 }
 
-fn list_row_parts(row: &gtk::Widget) -> (gtk::Image, gtk::Label, gtk::Label, gtk::Label) {
+fn list_row_parts(
+    row: &gtk::Widget,
+) -> (gtk::Image, gtk::Label, gtk::Label, gtk::Label, gtk::Label) {
     let icon = row
         .first_child()
         .and_then(|w| w.downcast::<gtk::Image>().ok())
@@ -182,7 +197,11 @@ fn list_row_parts(row: &gtk::Widget) -> (gtk::Image, gtk::Label, gtk::Label, gtk
         .next_sibling()
         .and_then(|w| w.downcast::<gtk::Label>().ok())
         .expect("list row name");
-    let size = name
+    let badge = name
+        .next_sibling()
+        .and_then(|w| w.downcast::<gtk::Label>().ok())
+        .expect("list row badge");
+    let size = badge
         .next_sibling()
         .and_then(|w| w.downcast::<gtk::Label>().ok())
         .expect("list row size");
@@ -190,10 +209,33 @@ fn list_row_parts(row: &gtk::Widget) -> (gtk::Image, gtk::Label, gtk::Label, gtk
         .next_sibling()
         .and_then(|w| w.downcast::<gtk::Label>().ok())
         .expect("list row date");
-    (icon, name, size, date)
+    (icon, name, badge, size, date)
 }
 
-fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
+fn apply_git_badge(badge: &gtk::Label, mark: Option<GitMark>) {
+    badge.remove_css_class("git-modified");
+    badge.remove_css_class("git-new");
+    badge.remove_css_class("git-deleted");
+    badge.remove_css_class("git-dirty");
+    match mark {
+        Some(mark) => {
+            badge.set_text(mark.badge());
+            badge.add_css_class(mark.css_class());
+            badge.set_tooltip_text(Some(mark.describe()));
+            badge.set_visible(true);
+        }
+        None => {
+            badge.set_text("");
+            badge.set_tooltip_text(None);
+            badge.set_visible(false);
+        }
+    }
+}
+
+fn build_list_factory(
+    selection: gtk::MultiSelection,
+    git_marks: Rc<RefCell<HashMap<String, GitMark>>>,
+) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let positions: Rc<RefCell<HashMap<usize, Rc<Cell<u32>>>>> =
         Rc::new(RefCell::new(HashMap::new()));
@@ -209,6 +251,11 @@ fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
         name.set_xalign(0.0);
         name.set_hexpand(true);
         name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let badge = gtk::Label::new(None);
+        badge.add_css_class("caption");
+        badge.add_css_class("git-badge");
+        badge.set_width_chars(2);
+        badge.set_visible(false);
         let size = gtk::Label::new(None);
         size.add_css_class("dim-label");
         size.set_xalign(1.0);
@@ -220,6 +267,7 @@ fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
         date.set_ellipsize(gtk::pango::EllipsizeMode::End);
         row.append(&icon);
         row.append(&name);
+        row.append(&badge);
         row.append(&size);
         row.append(&date);
         let popover = popover_for_row(&row);
@@ -231,6 +279,7 @@ fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
         list_item.set_child(Some(&row));
     });
     let positions_bind = positions.clone();
+    let git_marks_bind = git_marks.clone();
     factory.connect_bind(move |_factory, obj| {
         let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -245,9 +294,12 @@ fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
             cell.set(list_item.position());
         }
         let Some(row) = list_item.child() else { return };
-        let (icon, name, size, date) = list_row_parts(&row);
+        let (icon, name, badge, size, date) = list_row_parts(&row);
         set_icon_from_info(&icon, &info, 16);
         name.set_text(&info.display_name());
+        let name_key = info.name().to_string_lossy().into_owned();
+        let mark = git_marks_bind.borrow().get(&name_key).copied();
+        apply_git_badge(&badge, mark);
         if info.file_type() == gio::FileType::Directory {
             size.set_text("");
         } else {
@@ -267,7 +319,10 @@ fn build_list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
     factory
 }
 
-fn build_grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
+fn build_grid_factory(
+    selection: gtk::MultiSelection,
+    git_marks: Rc<RefCell<HashMap<String, GitMark>>>,
+) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let positions: Rc<RefCell<HashMap<usize, Rc<Cell<u32>>>>> =
         Rc::new(RefCell::new(HashMap::new()));
@@ -287,8 +342,14 @@ fn build_grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
         name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         name.set_max_width_chars(14);
         name.set_lines(1);
+        let badge = gtk::Label::new(None);
+        badge.add_css_class("caption");
+        badge.add_css_class("git-badge");
+        badge.set_halign(gtk::Align::Center);
+        badge.set_visible(false);
         cell.append(&icon);
         cell.append(&name);
+        cell.append(&badge);
         let popover = popover_for_row(&cell);
         let pos_cell = Rc::new(Cell::new(0u32));
         positions_setup
@@ -298,6 +359,7 @@ fn build_grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
         list_item.set_child(Some(&cell));
     });
     let positions_bind = positions.clone();
+    let git_marks_bind = git_marks.clone();
     factory.connect_bind(move |_factory, obj| {
         let Some(list_item) = obj.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -322,8 +384,15 @@ fn build_grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFact
             .next_sibling()
             .and_then(|w| w.downcast::<gtk::Label>().ok())
             .expect("grid name");
+        let badge = name
+            .next_sibling()
+            .and_then(|w| w.downcast::<gtk::Label>().ok())
+            .expect("grid badge");
         set_icon_from_info(&icon, &info, 64);
         name.set_text(&info.display_name());
+        let name_key = info.name().to_string_lossy().into_owned();
+        let mark = git_marks_bind.borrow().get(&name_key).copied();
+        apply_git_badge(&badge, mark);
     });
     let positions_teardown = positions;
     factory.connect_teardown(move |_factory, obj| {
@@ -390,8 +459,10 @@ impl Browser {
         let list_sel = gtk::MultiSelection::new(Some(sort_model.clone()));
         let grid_sel = gtk::MultiSelection::new(Some(sort_model.clone()));
 
-        let list_factory = build_list_factory(list_sel.clone());
-        let grid_factory = build_grid_factory(grid_sel.clone());
+        let git_marks: Rc<RefCell<HashMap<String, GitMark>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let list_factory = build_list_factory(list_sel.clone(), git_marks.clone());
+        let grid_factory = build_grid_factory(grid_sel.clone(), git_marks.clone());
         let list_view = gtk::ListView::new(Some(list_sel.clone()), Some(list_factory));
         list_view.set_show_separators(false);
         list_view.add_css_class("file-view");
@@ -447,12 +518,14 @@ impl Browser {
         let loading_label = gtk::Label::new(Some("Loading…"));
         loading_label.add_css_class("dim-label");
         let search = ContentSearch::new();
+        let flat = FlatPage::new();
         stack.add_named(&centered(&loading_label, true), Some("loading"));
         stack.add_named(&empty_page, Some("empty"));
         stack.add_named(&nomatch_page, Some("nomatch"));
         stack.add_named(&error_page, Some("error"));
         stack.add_named(&view_stack, Some("view"));
         stack.add_named(search.root(), Some("search"));
+        stack.add_named(flat.root(), Some("flat"));
 
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         frame.add_css_class("browser-frame");
@@ -481,6 +554,7 @@ impl Browser {
             stack,
             preview,
             search,
+            flat,
             window,
             pane_index,
             state,
@@ -502,6 +576,11 @@ impl Browser {
             page: RefCell::new(None),
             mirroring: Cell::new(false),
             error_buttons: RefCell::new(None),
+            git_marks,
+            git_meta: Rc::new(RefCell::new(None)),
+            git_generation: Cell::new(0),
+            git_pending: RefCell::new(None),
+            git_polling: Cell::new(false),
         });
         browser.setup_error_buttons();
         browser.connect_signals();
@@ -523,6 +602,26 @@ impl Browser {
                 },
             );
             browser.search.set_status_handler(move || {
+                if let Some(b) = weak_status.upgrade() {
+                    b.sync_toolbar_ui();
+                }
+            });
+            let weak_exit = Rc::downgrade(&browser);
+            let weak_open = Rc::downgrade(&browser);
+            let weak_status = Rc::downgrade(&browser);
+            browser.flat.set_handlers(
+                move || {
+                    if let Some(b) = weak_exit.upgrade() {
+                        b.exit_flat_view();
+                    }
+                },
+                move |entry| {
+                    if let Some(b) = weak_open.upgrade() {
+                        b.open_flat_entry(entry);
+                    }
+                },
+            );
+            browser.flat.set_status_handler(move || {
                 if let Some(b) = weak_status.upgrade() {
                     b.sync_toolbar_ui();
                 }
@@ -739,6 +838,9 @@ impl Browser {
     }
 
     pub fn status_text(&self) -> String {
+        if let Some(text) = self.flat.status_text() {
+            return text;
+        }
         if let Some(text) = self.search.status_text() {
             return text;
         }
@@ -760,6 +862,14 @@ impl Browser {
         }
         if selected > 0 {
             text.push_str(&format!(" · {selected} selected"));
+        }
+        if let Some((branch, changed)) = self.git_meta.borrow().as_ref()
+            && !branch.is_empty()
+        {
+            text.push_str(&format!(" · git:{branch}"));
+            if *changed > 0 {
+                text.push_str(&format!(" ({changed} changed)"));
+            }
         }
         text
     }
@@ -876,6 +986,10 @@ impl Browser {
         self.search.deactivate();
         self.preview.show_items(&[]);
         self.dir_list.set_file(None::<&gio::File>);
+        self.git_marks.borrow_mut().clear();
+        self.git_meta.replace(None);
+        self.git_generation.set(self.git_generation.get() + 1);
+        self.git_pending.replace(None);
         self.refresh_state();
         self.sync_toolbar_ui();
         self.window.update_actions();
@@ -917,6 +1031,7 @@ impl Browser {
         self.preview.show_items(&[]);
         self.refresh_state();
         self.focus_view();
+        self.start_git_status();
         self.window.on_browser_navigated(self, &target);
     }
 
@@ -935,6 +1050,7 @@ impl Browser {
         self.dir_list.set_file(None::<&gio::File>);
         self.dir_list.set_file(Some(&target));
         self.refresh_state();
+        self.start_git_status();
     }
 
     pub fn go_back(self: &Rc<Self>) {
@@ -979,6 +1095,10 @@ impl Browser {
     }
 
     pub fn focus_view(&self) {
+        if self.flat.is_active() {
+            self.flat.focus_entry();
+            return;
+        }
         if self.search.is_active() {
             self.search.focus_entry();
             return;
@@ -1295,6 +1415,9 @@ impl Browser {
         if self.search.is_active() {
             self.search.rerun();
         }
+        if self.flat.is_active() {
+            self.flat.rerun();
+        }
         self.refresh_state();
     }
 
@@ -1331,7 +1454,9 @@ impl Browser {
         let shown_n = self.sort_model.n_items();
         let filter = self.state.borrow().filter.clone();
         let manual_error = self.state.borrow().manual_error.clone();
-        let page_name = if self.search.is_active() {
+        let page_name = if self.flat.is_active() {
+            "flat"
+        } else if self.search.is_active() {
             "search"
         } else if let Some(message) = &manual_error {
             self.error_page.set_description(Some(message));
@@ -1386,6 +1511,184 @@ impl Browser {
             page.set_tooltip(&tooltip);
         }
         self.try_apply_pending_restore();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    pub fn flat_active(&self) -> bool {
+        self.flat.is_active()
+    }
+
+    pub fn enter_flat_view(self: &Rc<Self>) {
+        if !self.is_local_dir() {
+            self.window.toast("Flat view works in local folders only");
+            return;
+        }
+        if self.search.is_active() {
+            self.search.deactivate();
+        }
+        let show_hidden = self.window.settings.borrow().show_hidden;
+        self.flat.activate(self.local_path(), show_hidden);
+        self.refresh_state();
+        self.flat.focus_entry();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    pub fn exit_flat_view(self: &Rc<Self>) {
+        if !self.flat.is_active() {
+            return;
+        }
+        self.flat.deactivate();
+        self.refresh_state();
+        self.focus_view();
+        self.sync_toolbar_ui();
+        self.window.update_actions();
+    }
+
+    pub fn set_flat_view(self: &Rc<Self>, on: bool) {
+        if on {
+            self.enter_flat_view();
+        } else {
+            self.exit_flat_view();
+        }
+    }
+
+    fn open_flat_entry(self: &Rc<Self>, entry: &FlatEntry) {
+        let file = gio::File::for_path(&entry.path);
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        let window = self.window.clone();
+        let name = entry
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.relative.to_string_lossy().into_owned());
+        launcher.launch(
+            Some(&self.window.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Err(err) = result {
+                    window.toast(&format!("Couldn't open “{name}”: {}", err.message()));
+                }
+            },
+        );
+    }
+
+    /// Move the single selection by `delta` rows (clamped).
+    pub fn move_selection(&self, delta: i32) {
+        let n = self.sort_model.n_items();
+        if n == 0 {
+            return;
+        }
+        let current = self
+            .first_selected_pos()
+            .map(|p| p as i32)
+            .unwrap_or(if delta >= 0 { -1 } else { n as i32 });
+        let next = (current + delta).clamp(0, n as i32 - 1) as u32;
+        self.select_single_pos(next);
+        self.scroll_to_pos(next);
+    }
+
+    pub fn select_first(&self) {
+        if self.sort_model.n_items() > 0 {
+            self.select_single_pos(0);
+            self.scroll_to_pos(0);
+        }
+    }
+
+    pub fn select_last(&self) {
+        let n = self.sort_model.n_items();
+        if n > 0 {
+            self.select_single_pos(n - 1);
+            self.scroll_to_pos(n - 1);
+        }
+    }
+
+    /// Git mark badge for an immediate child name (test hook).
+    pub fn git_mark_for(&self, name: &str) -> Option<String> {
+        self.git_marks
+            .borrow()
+            .get(name)
+            .map(|mark| mark.badge().to_string())
+    }
+
+    pub fn git_branch(&self) -> Option<String> {
+        self.git_meta
+            .borrow()
+            .as_ref()
+            .map(|(branch, _)| branch.clone())
+            .filter(|branch| !branch.is_empty())
+    }
+
+    fn start_git_status(self: &Rc<Self>) {
+        let generation = self.git_generation.get() + 1;
+        self.git_generation.set(generation);
+        self.git_pending.replace(None);
+        self.git_marks.borrow_mut().clear();
+        self.git_meta.replace(None);
+        let Some(path) = self.local_path() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.git_pending.replace(Some(rx));
+        std::thread::spawn(move || {
+            let status = gitstatus::status_for_dir(&path);
+            let _ = tx.send((generation, status));
+        });
+        self.start_git_polling();
+    }
+
+    fn start_git_polling(self: &Rc<Self>) {
+        if self.git_polling.get() {
+            return;
+        }
+        self.git_polling.set(true);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(30), move || {
+            let Some(browser) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let outcome = match browser
+                .git_pending
+                .borrow()
+                .as_ref()
+                .map(|rx| rx.try_recv())
+            {
+                None => (None, false),
+                Some(Ok((generation, status))) => {
+                    if generation == browser.git_generation.get() {
+                        (Some(status), true)
+                    } else {
+                        (None, true)
+                    }
+                }
+                Some(Err(TryRecvError::Empty)) => (None, true),
+                Some(Err(TryRecvError::Disconnected)) => (None, false),
+            };
+            let (status, keep_going) = outcome;
+            if let Some(status) = status {
+                browser.git_pending.borrow_mut().take();
+                browser.apply_git_status(status);
+            }
+            if keep_going && browser.git_pending.borrow().is_some() {
+                glib::ControlFlow::Continue
+            } else {
+                browser.git_polling.set(false);
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    fn apply_git_status(self: &Rc<Self>, status: Option<GitStatus>) {
+        if let Some(status) = status {
+            let changed = status.marks.len();
+            *self.git_marks.borrow_mut() = status.marks;
+            self.git_meta.replace(Some((status.branch, changed)));
+        } else {
+            self.git_marks.borrow_mut().clear();
+            self.git_meta.replace(None);
+        }
+        self.custom_sorter.changed(gtk::SorterChange::Different);
         self.sync_toolbar_ui();
         self.window.update_actions();
     }

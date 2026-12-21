@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tandem::ops::{
     ConflictDecision, ConflictRequest, OpError, OpErrorKind, OpsContext, Progress, TestFaults,
-    batch_rename, copy_into_dir, create_folder, move_into_dir, rename_path, trash_path,
+    batch_rename, copy_into_dir, create_folder, move_into_dir, rename_path, restore_from_trash_at,
+    trash_path,
 };
 
 const OLD: &[u8] = b"ORIGINAL-DESTINATION-CONTENT";
@@ -584,4 +585,47 @@ fn batch_rename_swaps_cycles_and_validates_up_front() {
     );
     assert_eq!(fs::read(&c).unwrap(), b"CCC");
     assert_no_temp_entries(&dir);
+}
+
+#[test]
+fn restores_a_trashed_entry_from_trashinfo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trash = tmp.path().join("Trash");
+    fs::create_dir_all(trash.join("files")).unwrap();
+    fs::create_dir_all(trash.join("info")).unwrap();
+    let original = tmp.path().join("work").join("my file.txt");
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+
+    // Simulate what GIO wrote for an entry named "my file.txt" that got the
+    // collision-free trash name "my file.2.txt".
+    let payload = trash.join("files/my file.2.txt");
+    fs::write(&payload, b"payload").unwrap();
+    let encoded = original
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace(' ', "%20");
+    fs::write(
+        trash.join("info/my file.2.txt.trashinfo"),
+        format!("[Trash Info]\nPath={encoded}\nDeletionDate=2026-12-21T08:00:00\n"),
+    )
+    .unwrap();
+
+    let restored = restore_from_trash_at(&original, &trash).unwrap();
+    assert_eq!(restored, original);
+    assert_eq!(fs::read(&original).unwrap(), b"payload");
+    assert!(!payload.exists());
+    assert!(!trash.join("info/my file.2.txt.trashinfo").exists());
+
+    // Missing entry → clear error; existing target → Exists.
+    let err = restore_from_trash_at(&tmp.path().join("nope.txt"), &trash).unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::Invalid);
+    fs::write(&payload, b"second").unwrap();
+    fs::write(
+        trash.join("info/my file.2.txt.trashinfo"),
+        format!("[Trash Info]\nPath={encoded}\nDeletionDate=2026-12-21T09:00:00\n"),
+    )
+    .unwrap();
+    let err = restore_from_trash_at(&original, &trash).unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::Exists);
+    assert!(payload.exists());
 }

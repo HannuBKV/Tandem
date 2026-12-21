@@ -21,9 +21,13 @@ use gtk::glib;
 use vte4::prelude::*;
 
 use gtk4 as gtk;
+use tandem::actions::UserAction;
+use tandem::keys::{BindAction, ShortcutsConfig};
+use tandem::ops;
 use tandem::session::{
     self, PaneSession, Session, Settings, TabSession, ViewMode, load_session_from,
 };
+use tandem::undo::UndoOp;
 use tandem::window::WindowState;
 
 fn pump_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -506,6 +510,179 @@ fn v01_acceptance_scenarios_with_ui() {
     } else {
         eprintln!("skipping PDF/video preview scenario: helpers missing");
     }
+
+    // ---------------------------------------------------------------- 8 ----
+    // v0.3: git indicators, flat recursive view, Vim selection movement,
+    // undo, custom action execution and configurable shortcut loading.
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        let repo = tmp.path().join("grepo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("keep.txt"), b"keep").unwrap();
+        fs::write(repo.join("src/main.rs"), b"fn main() {}").unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        fs::write(repo.join("keep.txt"), b"modified").unwrap();
+        fs::write(repo.join("new.txt"), b"new").unwrap();
+        fs::write(repo.join("src/main.rs"), b"fn main() { changed }").unwrap();
+        ws3.set_active_pane(0);
+        lb0.navigate_file(gio::File::for_path(&repo), true);
+        assert!(
+            pump_until(Duration::from_secs(15), || {
+                lb0.git_mark_for("keep.txt").as_deref() == Some("M")
+                    && lb0.git_mark_for("new.txt").as_deref() == Some("U")
+                    && lb0.git_mark_for("src").as_deref() == Some("•")
+            }),
+            "git marks missing: keep={:?} new={:?} src={:?}",
+            lb0.git_mark_for("keep.txt"),
+            lb0.git_mark_for("new.txt"),
+            lb0.git_mark_for("src")
+        );
+        assert_eq!(lb0.git_branch().as_deref(), Some("main"));
+        assert!(
+            lb0.status_text().contains("git:main"),
+            "status: {}",
+            lb0.status_text()
+        );
+        lb0.navigate_file(gio::File::for_path(repo.join("src")), true);
+        assert!(
+            pump_until(Duration::from_secs(15), || {
+                lb0.git_mark_for("main.rs").as_deref() == Some("M")
+            }),
+            "subfolder git mark missing: {:?} err={:?}",
+            lb0.git_mark_for("main.rs"),
+            lb0.error_text()
+        );
+    } else {
+        eprintln!("skipping git scenario: git not installed");
+    }
+
+    // Flat recursive view with in-memory filter.
+    let flatroot = tmp.path().join("flatroot");
+    touch_dir(&flatroot.join("a"), &["one.txt", "two.log"]);
+    touch_dir(&flatroot.join("a/b"), &["three.txt"]);
+    touch_dir(&flatroot.join(".hidden"), &["secret.txt"]);
+    touch_dir(&flatroot, &["top.txt"]);
+    lb0.navigate_file(gio::File::for_path(&flatroot), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && lb0.item_count() == 2
+    }));
+    lb0.enter_flat_view();
+    assert!(lb0.flat_active());
+    assert!(
+        pump_until(Duration::from_secs(10), || lb0.flat.item_count() == 4),
+        "flat items: {:?} status={:?}",
+        lb0.flat.item_labels(),
+        lb0.flat.status_text()
+    );
+    assert_eq!(
+        lb0.flat.item_labels(),
+        vec!["a/b/three.txt", "a/one.txt", "a/two.log", "top.txt"]
+    );
+    lb0.flat.debug_set_query("three");
+    assert_eq!(lb0.flat.item_count(), 1);
+    assert_eq!(lb0.flat.item_labels(), vec!["a/b/three.txt"]);
+    lb0.exit_flat_view();
+    assert!(!lb0.flat_active());
+
+    // Vim-style selection helpers used by j/k/gg/G.
+    lb0.navigate_file(gio::File::for_path(&flatroot), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && lb0.item_count() == 2
+    }));
+    let names = lb0.item_names();
+    assert_eq!(names, vec!["a".to_string(), "top.txt".to_string()]);
+    lb0.select_first();
+    assert_eq!(lb0.selected_infos()[0].display_name(), names[0].as_str());
+    lb0.move_selection(1);
+    assert_eq!(lb0.selected_infos()[0].display_name(), names[1].as_str());
+    lb0.move_selection(1);
+    assert_eq!(lb0.selected_infos()[0].display_name(), names[1].as_str());
+    lb0.select_last();
+    assert_eq!(lb0.selected_infos()[0].display_name(), names[1].as_str());
+    lb0.move_selection(-1);
+    assert_eq!(lb0.selected_infos()[0].display_name(), names[0].as_str());
+
+    // Undo rename and new folder (and an empty-queue undo is a no-op toast).
+    let undo_dir = tmp.path().join("undo-dir");
+    fs::create_dir_all(&undo_dir).unwrap();
+    let old_path = undo_dir.join("old.txt");
+    fs::write(&old_path, b"undo me").unwrap();
+    let new_path = ops::rename_path(&old_path, "new.txt", false).unwrap();
+    ws3.push_undo(UndoOp::Rename {
+        from: old_path.clone(),
+        to: new_path.clone(),
+    });
+    ws3.undo_last();
+    assert!(
+        old_path.exists() && !new_path.exists(),
+        "undo rename failed"
+    );
+    let created = ops::create_folder(&undo_dir, "Created").unwrap();
+    ws3.push_undo(UndoOp::NewFolder {
+        path: created.clone(),
+    });
+    ws3.undo_last();
+    assert!(!created.exists(), "undo new folder failed");
+    ws3.undo_last();
+
+    // Custom action execution through the real command spawn path.
+    if let Some(dir_path) = lb0.local_path() {
+        let marker = tmp.path().join("custom-action-ran.txt");
+        let target = dir_path.join("top.txt");
+        let action = UserAction {
+            name: "Record".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("echo %f > {}", marker.display())],
+            extensions: vec!["txt".into()],
+            directories_only: false,
+        };
+        assert!(action.matches(std::slice::from_ref(&target)));
+        ws3.run_user_action(action, vec![target.clone()], dir_path);
+        assert!(
+            pump_until(Duration::from_secs(5), || marker.exists()),
+            "custom action marker missing"
+        );
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap().trim(),
+            target.to_string_lossy()
+        );
+    }
+
+    // Configurable shortcuts: shortcuts.json is loaded and matched.
+    let mut cfg = ShortcutsConfig::default();
+    cfg.set(BindAction::ToggleHidden, "Ctrl+Alt+H");
+    cfg.save_to(&tandem_dir).unwrap();
+    let ws5 = WindowState::new(&app);
+    let ctrl_alt = gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::ALT_MASK;
+    assert_eq!(
+        ws5.shortcut_action(gtk::gdk::Key::from_name("h").unwrap(), ctrl_alt),
+        Some(BindAction::ToggleHidden)
+    );
+    assert_eq!(
+        ws5.shortcut_action(
+            gtk::gdk::Key::from_name("h").unwrap(),
+            gtk::gdk::ModifierType::CONTROL_MASK
+        ),
+        None
+    );
 
     let _ = std::any::type_name::<gtk::Widget>();
 }

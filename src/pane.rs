@@ -442,6 +442,13 @@ impl Pane {
         self.active_tab().map(|t| t.browser.clone())
     }
 
+    /// Reload every tab's browser (after undo/sync/duplicate operations).
+    pub fn reload_all(&self) {
+        for tab in self.tabs.borrow().iter() {
+            tab.browser.reload_or_remount();
+        }
+    }
+
     pub fn tab_count(&self) -> usize {
         self.tab_view.n_pages().max(0) as usize
     }

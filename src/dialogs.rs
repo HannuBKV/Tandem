@@ -150,6 +150,7 @@ const SHORTCUTS_UI: &str = r#"
             <child><object class="GtkShortcutsShortcut"><property name="title">Jump to folder</property><property name="accelerator">&lt;Primary&gt;&lt;Shift&gt;l</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Command palette</property><property name="accelerator">&lt;Primary&gt;&lt;Shift&gt;p</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Reload / reconnect folder</property><property name="accelerator">&lt;Primary&gt;r</property></object></child>
+            <child><object class="GtkShortcutsShortcut"><property name="title">Undo last action</property><property name="accelerator">&lt;Primary&gt;z</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Show hidden files</property><property name="accelerator">&lt;Primary&gt;h</property></object></child>
           </object>
         </child>
@@ -173,6 +174,7 @@ const SHORTCUTS_UI: &str = r#"
             <child><object class="GtkShortcutsShortcut"><property name="title">Select all</property><property name="accelerator">&lt;Primary&gt;a</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Toggle preview</property><property name="accelerator">space</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Toggle terminal</property><property name="accelerator">F4</property></object></child>
+            <child><object class="GtkShortcutsShortcut"><property name="title">Vim navigation (when enabled)</property><property name="accelerator">j k h l g g G / : u</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">Bookmark this folder</property><property name="accelerator">&lt;Primary&gt;d</property></object></child>
             <child><object class="GtkShortcutsShortcut"><property name="title">List / grid view</property><property name="accelerator">&lt;Primary&gt;1 &lt;Primary&gt;2</property></object></child>
           </object>

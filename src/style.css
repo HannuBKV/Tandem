@@ -134,3 +134,26 @@ button.sidebar-section-header {
   background: transparent;
   box-shadow: none;
 }
+
+
+/* Git status badges */
+.git-badge {
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 6px;
+}
+.git-modified { color: rgba(232, 164, 92, 1); background: rgba(232, 164, 92, 0.16); }
+.git-new { color: rgba(111, 207, 122, 1); background: rgba(111, 207, 122, 0.16); }
+.git-deleted { color: rgba(255, 107, 107, 1); background: rgba(255, 107, 107, 0.16); }
+.git-dirty { color: rgba(208, 160, 255, 1); background: rgba(208, 160, 255, 0.16); }
+
+/* Sync / duplicate review tags */
+.sync-new { color: rgba(111, 207, 122, 1); font-weight: 700; }
+.sync-update { color: rgba(232, 164, 92, 1); font-weight: 700; }
+.sync-conflict { color: rgba(255, 107, 107, 1); font-weight: 700; }
+.sync-same { color: rgba(160, 160, 170, 1); }
+
+/* Flat recursive view */
+.flat-results row:nth-child(odd) {
+  background: alpha(currentColor, 0.03);
+}

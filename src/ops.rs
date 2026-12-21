@@ -806,6 +806,83 @@ pub fn create_folder(dir: &Path, name: &str) -> Result<PathBuf, OpError> {
     Ok(path)
 }
 
+/// Base directory of the freedesktop Trash (`$XDG_DATA_HOME/Trash` or
+/// `~/.local/share/Trash`).
+pub fn trash_base_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("Trash");
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    home.join(".local/share/Trash")
+}
+
+/// Restore the most recently trashed entry whose original path is `original`.
+pub fn restore_from_trash(original: &Path) -> Result<PathBuf, OpError> {
+    restore_from_trash_at(original, &trash_base_dir())
+}
+
+/// Restore an entry from a specific Trash directory layout (`info/` and
+/// `files/`), matching `Path=` in the `.trashinfo` files.
+pub fn restore_from_trash_at(original: &Path, trash_base: &Path) -> Result<PathBuf, OpError> {
+    let info_dir = trash_base.join("info");
+    let files_dir = trash_base.join("files");
+    let target = original.to_string_lossy().into_owned();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Ok(read) = fs::read_dir(&info_dir) {
+        for entry in read.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(OsStr::to_str) != Some("trashinfo") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut orig = None;
+            let mut deleted = String::new();
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("Path=") {
+                    orig = Some(crate::archive::percent_decode(value.trim()));
+                } else if let Some(value) = line.strip_prefix("DeletionDate=") {
+                    deleted = value.trim().to_string();
+                }
+            }
+            if orig.as_deref() == Some(target.as_str())
+                && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+            {
+                candidates.push((deleted, stem.to_string()));
+            }
+        }
+    }
+    // Latest deletion first.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let Some((_, stem)) = candidates.into_iter().next() else {
+        return Err(OpError::invalid(format!(
+            "No Trash entry was found for “{}”",
+            original.display()
+        )));
+    };
+    if fs::symlink_metadata(original).is_ok() {
+        return Err(OpError::exists(original));
+    }
+    if let Some(parent) = original.parent() {
+        fs::create_dir_all(parent).map_err(|err| OpError::io_at(parent, &err))?;
+    }
+    let trashed = files_dir.join(&stem);
+    if fs::symlink_metadata(&trashed).is_err() {
+        return Err(OpError::io_at(
+            &trashed,
+            &io::Error::new(io::ErrorKind::NotFound, "Trashed payload is missing"),
+        ));
+    }
+    fs::rename(&trashed, original).map_err(|err| OpError::io_at(original, &err))?;
+    let _ = fs::remove_file(info_dir.join(format!("{stem}.trashinfo")));
+    Ok(original.to_path_buf())
+}
+
 /// Move a local path to the Trash through GIO. If the Trash is unsupported the
 /// item is left in place and the error explains why — never a permanent delete.
 pub fn trash_path(path: &Path) -> Result<(), OpError> {

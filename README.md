@@ -8,7 +8,10 @@ toggle in the header bar collapses the window to a single column when two
 panes are not needed. v0.2 adds drag and drop, a visible transfer queue, batch
 rename with a live diff, content search, a command palette, folder jumping,
 linked tabs, saved workspaces, GVFS remote folders and archives, and PDF/video
-previews.
+previews. v0.3 adds a reviewed one-way folder sync, duplicate detection,
+SHA-256 checksums, undo for rename/batch rename/new folder/Trash, a flat
+recursive view, configurable keyboard shortcuts, optional Vim navigation,
+custom actions, and Git status indicators.
 
 ## Stack and versions (verified on this host)
 
@@ -22,7 +25,7 @@ previews.
 | GLib / GIO | 2.88.0 (`libglib2.0-dev` / `libgio-2.0-dev` 2.88.0-1ubuntu0.1) |
 | gdk-pixbuf | 2.44.5 (`libgdk-pixbuf-2.0-dev`, already present) |
 | Rust / Cargo | 1.100.1 |
-| Rust crates | `gtk4` 0.11.5 (feature `gnome_50`), `libadwaita` 0.9.2 (features `v1_9`, `gtk_v4_22`), `vte4` 0.10.0 (`v0_84`), `gio` 0.22 (feature `v2_88`), `glib` 0.22, `gdk-pixbuf` 0.22, `serde` 1, `serde_json` 1; dev: `tempfile` 3 |
+| Rust crates | `gtk4` 0.11.5 (feature `gnome_50`), `libadwaita` 0.9.2 (features `v1_9`, `gtk_v4_22`), `vte4` 0.10.0 (`v0_84`), `gio` 0.22 (feature `v2_88`), `glib` 0.22, `gdk-pixbuf` 0.22, `serde` 1, `serde_json` 1, `sha2` 0.10; dev: `tempfile` 3 |
 
 ### System packages
 
@@ -53,6 +56,8 @@ Configuration and session data live in the XDG config directory:
 - `~/.config/tandem/settings.json` — hidden files, sidebar, tandem mode, bookmarks
 - `~/.config/tandem/session.json` — window size, pane split, panes, tabs, active pane/tab, view mode, sort, pin state
 - `~/.config/tandem/workspaces.json` — saved workspaces (name → panes, active pane, split position)
+- `~/.config/tandem/shortcuts.json` — custom keyboard shortcut overrides written by **Customize Shortcuts…**
+- `~/.config/tandem/actions.json` — user-defined custom actions written by **Custom Actions…**
 
 All are written atomically (temp file + rename) and ignored when corrupt.
 
@@ -60,7 +65,7 @@ All are written atomically (temp file + rename) and ignored when corrupt.
 
 ```bash
 scripts/build-deb.sh                       # cargo build --release + dpkg-deb
-sudo apt install ./dist/tandem_0.2.0_amd64.deb
+sudo apt install ./dist/tandem_0.3.0_amd64.deb
 ```
 
 The script stages and builds `dist/tandem_<version>_<arch>.deb` (ignored by git)
@@ -75,8 +80,8 @@ with:
 Runtime dependencies: `libgtk-4-1`, `libadwaita-1-0`, `libvte-2.91-gtk4-0`,
 `libglib2.0-0t64`, `libgdk-pixbuf-2.0-0`, `libc6`; recommended helpers:
 `gvfs-backends` (SFTP/SMB/WebDAV and archive mounts), `ripgrep` (content
-search), `poppler-utils` (`pdftocairo` for PDF previews) and
-`gstreamer1.0-tools` (video frame previews). Content search also looks for
+search), `poppler-utils` (`pdftocairo` for PDF previews),
+`gstreamer1.0-tools` (video frame previews) and `git` (status indicators; optional). Content search also looks for
 `~/.local/bin/rg` and honours `$TANDEM_RG`. The desktop file passes
 `desktop-file-validate` and the metainfo passes `appstreamcli validate --no-net`.
 The app sets its own window icon when `dev.tandem.Tandem` is installed in the
@@ -173,6 +178,73 @@ icon theme.
   `~/Templates`, `~/Public` when `user-dirs.dirs` is unavailable, and the
   Devices section has a collapsible disclosure header.
 
+## v0.3 features
+
+- [x] **Reviewed one-way folder sync** — Tools ▸ One-Way Sync to Other Pane…
+  plans an additive sync from the active local folder to the other pane's local
+  folder: files/directories are listed with NEW / UPDATE / SAME / CONFLICT tags,
+  the destination-only entries are never deleted, symlinks are preserved as
+  symlinks, folder-vs-file clashes are reported as CONFLICT and skipped. The
+  sync button is disabled when there are no changes; applying happens in a
+  worker thread using the copy engine (`Replace` policy for reviewed updates)
+  and each copied regular file is re-hashed and verified against the source
+  SHA-256, with a report/toast at the end.
+- [x] **Duplicate detection** — Tools ▸ Find Duplicate Files… scans the active
+  folder tree by size then SHA-256 (worker thread), opens a wide review dialog
+  listing each group with KEEP / TRASH tags, total reclaimable bytes and a
+  destructive **Move N to Trash** button that keeps the first copy of every
+  group, trashes the rest and pushes one undo entry. Empty files and symlinks
+  are ignored; the scan is local-only.
+- [x] **SHA-256 verification** — Tools ▸ Show SHA-256 Checksum… hashes the
+  single selected local file on a worker thread and shows the lowercase hex
+  digest in a read-only monospace entry (selectable/copyable) with the file
+  size; also used internally for sync verification and duplicate groups.
+- [x] **Undo for supported operations** — Ctrl+Z / Tools ▸ Undo Last Action
+  (and `u` in Vim navigation) pops an in-memory undo stack (max 30): single
+  rename, batch rename (swaps/cycles undone through the same two-phase rename
+  engine), new folder (only if the folder is still empty), and Trash restore
+  (moves items back from the freedesktop Trash using the `Path=` and
+  `DeletionDate=` entries in `trashinfo`, latest entry first). Failures leave
+  the undo entry on the stack and show an error dialog; copy/move/sync are not
+  undoable.
+- [x] **Flat recursive view** — Tools ▸ Flat Recursive View lists every file
+  below the current local folder in one list with relative paths, sizes and an
+  in-memory filter box (matches the relative path, debounced). Scanning runs on
+  a worker thread with hidden-file toggle support, a 20,000-entry scan cap and
+  a 1,000-row render cap (both noted in the status line); symlinks are listed
+  but never followed; Escape or the menu action exits back to the folder view.
+- [x] **Configurable keyboard shortcuts** — Tools ▸ Customize Shortcuts… edits
+  the bindable actions in a scrollable dialog with Default buttons, live
+  validation (modifier/key syntax, duplicates rejected, defaults cannot be
+  cleared) and saves overrides to `shortcuts.json`. Defaults match the v0.1/v0.2
+  bindings; all configurable keys go through the saved config (including
+  `Ctrl+L`, `Ctrl+F`, `Ctrl+T`, `Ctrl+W`, `Ctrl+H`, `Ctrl+D`, `Ctrl+Shift+N`,
+  `Ctrl+R`, `Ctrl+Q`, `Ctrl+Shift+F/L/P`, `Ctrl+Z`).
+- [x] **Vim navigation (optional)** — toggle **Vim Navigation** in Tools/menu or
+  the command palette (persisted in `settings.json` as `vim_keys`): in the file
+  view `j`/`k` move selection, `h` goes to the parent folder, `l` opens the
+  selection, `gg` selects the first row, `G` the last, `/` focuses the filter,
+  `:` opens the command palette and `u` undoes. When on, printable keys no
+  longer start the quick filter except via `/`; normal typing is restored when
+  off.
+- [x] **Custom actions** — Tools ▸ Custom Actions… opens an editor for
+  user-defined commands (name, command, arguments, optional comma-separated
+  extensions, folders-only flag) stored in `actions.json`. Arguments support
+  `%f` (first selected path), `%F` (all selected paths as separate arguments,
+  or all paths when arguments are empty) and `%d` (current folder). Actions
+  appear in the command palette, in Tools ▸ Run Custom Action… when they match
+  the selection, and spawn detached with the current folder as working
+  directory.
+- [x] **Git status indicators** — for local folders inside a Git repository a
+  worker runs `git status --porcelain=v1 -z --untracked-files=all`; immediate
+  children get a colored badge (M modified/renamed, A added, D deleted,
+  U untracked, ! conflict, • folder containing changes) and the status bar
+  appends `git:<branch> (N changed)`. Refreshes on navigation and reload; no
+  background repository polling.
+- [x] **Separate-project evaluations** — `docs/future-projects.md` evaluates S3,
+  remote-to-remote transfers, Office previews and performance on millions of
+  entries with recommended scope, effort and risks.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -195,6 +267,7 @@ icon theme.
 | `Ctrl+Shift+P` | Command palette |
 | `Ctrl+R` | Reload / reconnect the current folder |
 | `Ctrl+D` | Toggle bookmark for the current folder |
+| `Ctrl+Z` | Undo last supported action (rename, batch rename, new folder, Trash) |
 | `Ctrl+A` | Select all |
 | `Ctrl+1` / `Ctrl+2` | List view / grid view |
 | `F1` | Keyboard shortcuts window |
@@ -204,6 +277,15 @@ File shortcuts are scoped to the file view: entries, dialogs and the terminal
 receive their own editing and shell keys (the terminal only yields `F4`/`F1`).
 Typing printable characters in the file view starts a filter; `Backspace`
 edits it, `Esc` clears it.
+
+Shortcuts marked above as configurable are stored in `shortcuts.json` and can
+be rebound in **Tools ▸ Customize Shortcuts…** (invalid or duplicate bindings
+are rejected live; a **Default** button restores the built-in binding). `F1`,
+`F2`, `F4`, `F5`, `F6`, `F8`, `F9`, `Delete`, `Space`, `Tab`, `Enter`, the
+`Alt+Arrow` history keys and `Ctrl+1`/`Ctrl+2` remain fixed. With Vim
+Navigation enabled the file view uses `j`/`k`/`h`/`l`, `gg`/`G`, `/`, `:` and
+`u` as described above; all other printable keys do nothing until it is turned
+off.
 
 ## File operations and data integrity
 
@@ -257,16 +339,32 @@ it with a display, e.g.
 7. PDF and video previews reach the image page with the expected captions
    (`PDF — page 1`, `Video · …`), generated on the fly with `pdftocairo` and
    `ffmpeg`+GStreamer when available.
+8. v0.3: Git badges in a real temporary repository (M/U/• and subfolder scope,
+   branch in the status line), flat recursive view with hidden filtering,
+   multi-level entries and debounced filtering, Vim selection movement
+   (`select_first`/`move_selection`/`select_last`), undo of rename and new
+   folder plus empty-queue undo, custom action execution through the real
+   spawn path with `%f` expansion, and loading a customized `shortcuts.json`
+   (`Ctrl+Alt+H` rebound for Toggle Hidden; the default `Ctrl+H` no longer
+   matches).
 
 `tests/remote.rs` starts a small in-process WebDAV server, browses it through
 GVFS in a real window, turns the server off to check the error state, turns it
 back on and verifies Retry/reload recovery plus subfolder navigation (skipped
 without a display or `gvfsd-dav`).
 
-Library tests cover the new v0.2 planners: archive URI encoding/parsing, batch
+Library tests cover the v0.2 planners (archive URI encoding/parsing, batch
 rename naming/collision rules, linked-tab path mapping, ripgrep argument
 building + vimgrep parsing + a real `rg` run, workspace persistence, PDF/video
-caption parsing, and the sidebar fallback/queue logic through UI hooks.
+caption parsing, sidebar fallback/queue logic) and the v0.3 modules: SHA-256
+FIPS vectors and streaming file hash, sync planning/apply/idempotency/type
+conflicts/updated symlinks, duplicate grouping/reclaimable bytes, flat scan
+sorting/hidden/symlink/cancel/limit/filter, shortcut parsing/matching/
+validation/persistence and Vim key mapping, custom action store/matching/
+argument expansion/validation, Git porcelain parsing (rename pairs, scoped
+subfolder, conflicts) plus a real temporary Git repository, undo rename/batch
+swap/new-folder guards, and `trashinfo` restore (latest entry, missing payload,
+existing target).
 
 Test fixtures are disposable temp directories (and `/dev/shm` for the
 cross-device tests, skipped automatically when unavailable), with an isolated
@@ -319,6 +417,57 @@ defaults; location parsing; natural sorting; filename filtering.
   (`tests/ui.rs`) and the packaged `.deb` binary were run on the native Wayland
   session (no visual capture), so Wayland-specific rendering was not inspected
   screenshot-by-screenshot.
+- v0.3 sync is additive only: destination-only entries are never removed and
+  it does not implement mirror mode or deletions. Planning hashes every source
+  file and every same-name destination file on the calling thread before the
+  dialog opens (large trees make the dialog appear late); applying copies in a
+  worker thread and verifies each copied regular file's SHA-256, but a hash
+  mismatch is reported without deleting the copied file. Folder-vs-file
+  conflicts are skipped and count as non-blocking.
+- Duplicate detection reads candidate files with the same size in full to
+  compute SHA-256; only the first 60 groups are listed in the review dialog
+  (the button still acts on every group), empty files and symlinks are ignored,
+  and there is no per-group or per-file checkbox. The scan and review dialog
+  buttons were validated through the planner/scanner tests and the UI code path,
+  not scripted dialog clicks.
+- Undo history is in-memory per window (lost on quit, max 30 entries). Trash
+  undo restores the most recent `trashinfo` entry whose decoded `Path=` equals
+  the original path; it does not detect a different file manually placed in
+  Trash under the same path or restore per-file permissions across mounts.
+  Copy, move, sync and duplicate-trash are not undoable except that duplicate
+  removal is recorded as a Trash undo entry.
+- Flat recursive view scans at most 20,000 entries (files only, directories are
+  not rows) and renders at most 1,000 filtered rows; opening a row launches the
+  default application and filtering matches the relative path string, not
+  file contents. Search and flat views are mutually exclusive; both only work
+  in local folders.
+- Git indicators are computed once per navigation/reload by running the `git`
+  CLI (not a library) and only mark immediate children of the current folder;
+  folders aggregate to a single • badge and nested repository changes are not
+  detailed until navigated into. There is no file-watcher driven auto-refresh,
+  stash/submodule/ignored status display, or blame/history UI. `git` missing
+  from `PATH` simply hides the indicators.
+- Custom actions run detached with stdin/stdout/stderr set to null: there is no
+  output capture, terminal, exit-status dialog or undo, and the editor's
+  argument field splits tokens on whitespace without shell-style quoting. All
+  selected paths must match the action's extension/folders-only filter; if the
+  action is not shown in Run Custom Action… or the palette, the filter did not
+  match (or the selection was empty). Editor save validates names/commands and
+  rejects duplicates; the editor/custom-action dialogs themselves were checked
+  by compile and code path, while store/matching/expansion/spawn were tested.
+- Configurable shortcuts cover the action list above only; fixed keys (`F1`,
+  `F2`, `F4`, `F5`, `F6`, `F8`, `F9`, `Delete`, `Space`, `Tab`, `Enter`,
+  `Alt+Arrow`, `Ctrl+1`, `Ctrl+2`) cannot be rebound. Matching requires the
+  exact modifier set (extra modifiers do not fall through) and is layout
+  aware via GDK key names; the Customize Shortcuts dialog's live validation,
+  Default buttons and save path were tested at the config/validation layer and
+  through the UI code path, not by scripted button clicks. Vim navigation
+  implements only the listed motions (no counts, visual mode, marks, search
+  history or `dd`-style edits).
+- SHA-256 dialog flow and the one-way sync / duplicate review dialogs were
+  verified through their unit-tested planners and real UI hooks (Git, flat view,
+  undo, custom spawn, shortcut loading); the modal dialogs' buttons were not
+  clicked through by the automation harness on this desktop.
 - Special files (FIFOs, sockets, device nodes) are skipped rather than copied.
 - Directory permissions are not preserved from the source (files keep their
   mode); copied directories receive default permissions.
@@ -336,9 +485,17 @@ defaults; location parsing; natural sorting; filename filtering.
 | `src/main.rs`, `src/app.rs` | Entry point, `AdwApplication`, CSS loading |
 | `src/window.rs` | Main window state, actions, key controller, tandem toggle, session build/save, workspaces, linked tabs, quick switcher entry points, batch rename dialog |
 | `src/pane.rs` | Pane: tab bar/view, toolbar, breadcrumbs, location/filter entries, status bar, terminal per tab, tab replacement for workspaces |
-| `src/browser.rs` | Directory model (`GtkDirectoryList` → filter → sort → multi-selection), list/grid views, history, filtering, preview integration, DnD, remote mount/reload, archive opening, content-search page |
+| `src/browser.rs` | Directory model (`GtkDirectoryList` → filter → sort → multi-selection), list/grid views, history, filtering, preview integration, DnD, remote mount/reload, archive opening, content-search and flat pages, Git badge polling, selection movement helpers |
 | `src/preview.rs` | Preview panel (image, PDF, video first frame, text, info), async workers with generation tokens |
 | `src/search.rs`, `src/search_ui.rs` | Ripgrep argument building/vimgrep parsing/runner; embedded content-search page |
+| `src/flat.rs`, `src/flat_ui.rs` | Flat recursive scan/filter (worker thread); embedded flat-view page |
+| `src/gitstatus.rs` | `git status --porcelain=v1 -z` parsing and child mark aggregation (worker thread) |
+| `src/hash.rs` | Streaming SHA-256 file/bytes hashing |
+| `src/sync.rs` | One-way additive sync plan, conflict detection, apply + SHA-256 verification |
+| `src/dupes.rs` | Duplicate grouping by size then SHA-256, reclaimable bytes, removal list |
+| `src/undo.rs` | Undo operations for rename, batch rename, new folder and Trash restore |
+| `src/keys.rs` | Shortcut action catalog, accelerator parsing/matching, `shortcuts.json`, Vim key mapping |
+| `src/actions.rs` | Custom action definitions, matching, token expansion and `actions.json` |
 | `src/quickjump.rs` | Quick switcher popover used by Jump to Folder and the command palette |
 | `src/batch.rs` | Batch rename rules, name pattern tokens, collision/duplicate detection |
 | `src/links.rs` | Linked-tab relative path mapping |
@@ -355,8 +512,9 @@ defaults; location parsing; natural sorting; filename filtering.
 | `src/format.rs` | Size/date/mode formatting, breadcrumbs, display names |
 | `style.css` | Focus ring, preview card, sidebar, rows, terminal padding |
 | `tests/ops.rs` | File-operation integration tests |
-| `tests/ui.rs` | GTK main-loop acceptance tests (7 scenarios: large dir switching, shell across tabs, unavailable location/bookmark restore, linked tabs, workspaces, archive browsing, PDF/video previews) |
+| `tests/ui.rs` | GTK main-loop acceptance tests (8 scenarios: large dir switching, shell across tabs, unavailable location/bookmark restore, linked tabs, workspaces, archive browsing, PDF/video previews; v0.3 Git/flat/undo/Vim/custom-action/shortcut checks) |
 | `tests/remote.rs` | WebDAV through GVFS: browse, disconnect error, reconnect recovery, subfolder navigation |
 | `packaging/` | Desktop entry, app icon, AppStream metainfo, Debian copyright |
 | `scripts/build-deb.sh` | Builds `dist/tandem_<version>_<arch>.deb` |
+| `docs/future-projects.md` | Evaluations for S3, remote-to-remote, Office previews, millions of entries |
 | `GNOME-File-Manager.md` | Project brief and roadmap (local file, git-ignored) |

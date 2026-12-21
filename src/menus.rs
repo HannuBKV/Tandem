@@ -39,6 +39,7 @@ pub fn pane_menu() -> gio::Menu {
                 item("New _Folder…", "win.new-folder", None),
                 item("_Rename…", "win.rename", None),
                 item("_Batch Rename…", "win.batch-rename", None),
+                item("_Undo Last Action", "win.undo", None),
                 item("Move to _Trash", "win.trash", None),
                 item("Copy to Other Pane", "win.copy-other", None),
                 item("Move to Other Pane", "win.move-other", None),
@@ -57,6 +58,23 @@ pub fn pane_menu() -> gio::Menu {
                 item("_Command Palette", "win.command-palette", None),
                 item("_Reload Folder", "win.reload", None),
                 item("Connect to _Server…", "win.connect-server", None),
+            ],
+        ),
+    );
+    append_section(
+        &menu,
+        Some("Tools"),
+        &section(
+            None,
+            vec![
+                item("One-Way _Sync to Other Pane…", "win.sync-folder", None),
+                item("Find _Duplicates…", "win.find-duplicates", None),
+                item("Show SHA-256 _Checksum…", "win.checksum", None),
+                item("Flat Recursive View", "win.flat-view", None),
+                item("Vim Navigation", "win.vim-navigation", None),
+                item("_Custom Actions…", "win.custom-actions-edit", None),
+                item("_Run Custom Action…", "win.custom-actions-run", None),
+                item("Customize _Shortcuts…", "win.customize-shortcuts", None),
             ],
         ),
     );
@@ -104,7 +122,25 @@ pub fn main_menu() -> gio::Menu {
                 item("New _Tab", "win.new-tab", None),
                 item("New _Folder…", "win.new-folder", None),
                 item("_Batch Rename…", "win.batch-rename", None),
+                item("_Undo Last Action", "win.undo", None),
                 item("Open _Terminal", "win.toggle-terminal", None),
+            ],
+        ),
+    );
+    append_section(
+        &menu,
+        Some("Tools"),
+        &section(
+            None,
+            vec![
+                item("One-Way _Sync to Other Pane…", "win.sync-folder", None),
+                item("Find _Duplicates…", "win.find-duplicates", None),
+                item("Show SHA-256 _Checksum…", "win.checksum", None),
+                item("Flat Recursive View", "win.flat-view", None),
+                item("Vim Navigation", "win.vim-navigation", None),
+                item("_Custom Actions…", "win.custom-actions-edit", None),
+                item("_Run Custom Action…", "win.custom-actions-run", None),
+                item("Customize _Shortcuts…", "win.customize-shortcuts", None),
             ],
         ),
     );
