@@ -664,6 +664,22 @@ pub fn move_into_dir(
     }
 }
 
+/// Create a new empty file named `name` in `dir`. Never overwrites an existing entry.
+pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, OpError> {
+    validate_name(name)?;
+    let path = dir.join(name);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Err(OpError::exists(&path));
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|err| OpError::io_at(&path, &err))?;
+    file.sync_all().map_err(|err| OpError::io_at(&path, &err))?;
+    Ok(path)
+}
+
 pub fn validate_name(name: &str) -> Result<(), OpError> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(OpError::invalid("Enter a name"));

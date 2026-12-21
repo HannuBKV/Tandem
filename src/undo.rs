@@ -14,6 +14,8 @@ pub enum UndoOp {
     BatchRename { moves: Vec<(PathBuf, PathBuf)> },
     /// Undo folder creation (only if the folder is still empty).
     NewFolder { path: PathBuf },
+    /// Undo empty-file creation (only if the file is still empty).
+    NewFile { path: PathBuf },
     /// Undo moving items to Trash by restoring them.
     Trash { originals: Vec<PathBuf> },
 }
@@ -36,6 +38,7 @@ impl UndoOp {
                 )
             }
             UndoOp::NewFolder { path } => format!("Create folder “{}”", short(path)),
+            UndoOp::NewFile { path } => format!("Create file “{}”", short(path)),
             UndoOp::Trash { originals } => format!(
                 "Move {} item{} to Trash",
                 originals.len(),
@@ -77,6 +80,18 @@ impl UndoOp {
                         short(path)
                     )
                 })
+            }
+            UndoOp::NewFile { path } => {
+                let meta = fs::symlink_metadata(path)
+                    .map_err(|_| format!("File “{}” no longer exists", short(path)))?;
+                if meta.is_file() && meta.len() == 0 {
+                    fs::remove_file(path).map_err(|err| format!("Couldn't remove file: {err}"))
+                } else {
+                    Err(format!(
+                        "“{}” is no longer empty, so it was kept",
+                        short(path)
+                    ))
+                }
             }
             UndoOp::Trash { originals } => {
                 let total = originals.len();
@@ -156,6 +171,21 @@ mod tests {
         let err = op.undo().unwrap_err();
         assert!(err.contains("may contain files"), "{err}");
         assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn undo_new_file_only_while_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("new.txt");
+        fs::write(&file, b"").unwrap();
+        let op = UndoOp::NewFile { path: file.clone() };
+        assert_eq!(op.description(), "Create file “new.txt”");
+        op.undo().unwrap();
+        assert!(!file.exists());
+        fs::write(&file, b"content").unwrap();
+        let err = op.undo().unwrap_err();
+        assert!(err.contains("no longer empty"), "{err}");
+        assert!(file.exists());
     }
 
     #[test]

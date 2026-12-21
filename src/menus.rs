@@ -25,6 +25,14 @@ fn append_section(parent: &gio::Menu, label: Option<&str>, menu: &gio::Menu) {
     parent.append_section(label, menu);
 }
 
+/// Context menu shown when right-clicking empty space in the file view.
+pub fn background_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some("New _Folder…"), Some("win.new-folder"));
+    menu.append(Some("New _File…"), Some("win.new-file"));
+    menu
+}
+
 /// Menu shown from the hamburger button in each pane toolbar.
 pub fn pane_menu() -> gio::Menu {
     let menu = gio::Menu::new();
@@ -37,6 +45,7 @@ pub fn pane_menu() -> gio::Menu {
             vec![
                 item("New _Tab", "win.new-tab", None),
                 item("New _Folder…", "win.new-folder", None),
+                item("New _File…", "win.new-file", None),
                 item("_Rename…", "win.rename", None),
                 item("_Batch Rename…", "win.batch-rename", None),
                 item("_Undo Last Action", "win.undo", None),
@@ -132,6 +141,7 @@ pub fn main_menu() -> gio::Menu {
             vec![
                 item("New _Tab", "win.new-tab", None),
                 item("New _Folder…", "win.new-folder", None),
+                item("New _File…", "win.new-file", None),
                 item("_Batch Rename…", "win.batch-rename", None),
                 item("_Undo Last Action", "win.undo", None),
                 item("Open _Terminal", "win.toggle-terminal", None),

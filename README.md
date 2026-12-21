@@ -110,7 +110,9 @@ icon theme.
   Replace / Skip / Keep Both / Cancel conflict dialog ("Apply to all"). Copies
   are staged as temp entries and committed with atomic renames, symlinks are
   preserved and never followed, cross-filesystem moves verify before removing
-  the source, and nothing is overwritten silently.
+  the source, and nothing is overwritten silently. Right-clicking empty space
+  in the file view offers **New Folder…** and **New File…** (empty file, unique
+  name required, undoable while still empty).
 - **Batch rename** — F2 on a multi-selection opens pattern (`{name}`, `{ext}`,
   `{n}`) or find-and-replace renaming with a live old → new diff and
   duplicate/invalid/collision checks; two-phase renames handle swaps and cycles.

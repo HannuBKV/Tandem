@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tandem::ops::{
     ConflictDecision, ConflictRequest, OpError, OpErrorKind, OpsContext, Progress, TestFaults,
-    batch_rename, copy_into_dir, create_folder, empty_trash_at, move_into_dir, rename_path,
-    restore_from_trash_at, trash_path,
+    batch_rename, copy_into_dir, create_file, create_folder, empty_trash_at, move_into_dir,
+    rename_path, restore_from_trash_at, trash_path,
 };
 
 const OLD: &[u8] = b"ORIGINAL-DESTINATION-CONTENT";
@@ -664,4 +664,33 @@ fn empties_a_freedesktop_trash_without_following_symlinks() {
     // Emptying again is a no-op, and a missing Trash layout yields 0.
     assert_eq!(empty_trash_at(&trash).unwrap(), 0);
     assert_eq!(empty_trash_at(&tmp.path().join("no-trash")).unwrap(), 0);
+}
+
+#[test]
+fn create_file_is_exclusive_and_validates_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = create_file(dir, "new file.txt").unwrap();
+    assert_eq!(path, dir.join("new file.txt"));
+    assert!(path.is_file());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    assert_eq!(fs::read(&path).unwrap(), b"");
+
+    // Never overwrites an existing file or directory.
+    let err = create_file(dir, "new file.txt").unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::Exists);
+    fs::create_dir(dir.join("sub")).unwrap();
+    let err = create_file(dir, "sub").unwrap_err();
+    assert_eq!(err.kind, OpErrorKind::Exists);
+
+    // Same name validation as folders.
+    assert_eq!(
+        create_file(dir, "a/b").unwrap_err().kind,
+        OpErrorKind::Invalid
+    );
+    assert_eq!(create_file(dir, "").unwrap_err().kind, OpErrorKind::Invalid);
+    assert_eq!(
+        create_file(dir, "..").unwrap_err().kind,
+        OpErrorKind::Invalid
+    );
 }

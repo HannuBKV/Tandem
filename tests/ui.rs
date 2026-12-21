@@ -1086,6 +1086,29 @@ fn v01_acceptance_scenarios_with_ui() {
         "Trash must not be stored as a hidden place"
     );
 
+    // New File action is available in local folders; creating a file through
+    // the same ops + reload_and_reveal path the dialog uses updates the list.
+    let newfile_dir = tmp.path().join("newfile-action");
+    fs::create_dir_all(&newfile_dir).unwrap();
+    ws3.set_active_pane(0);
+    lb0.navigate_file(gio::File::for_path(&newfile_dir), true);
+    assert!(pump_until(Duration::from_secs(10), || {
+        !lb0.is_loading() && lb0.item_count() == 0
+    }));
+    assert!(
+        ws3.window.is_action_enabled("new-file"),
+        "new-file action should be enabled in a local folder"
+    );
+    let created_file = ops::create_file(&newfile_dir, "created-by-test.txt").unwrap();
+    lb0.reload_and_reveal(&created_file);
+    assert!(
+        pump_until(Duration::from_secs(5), || {
+            lb0.item_names().iter().any(|n| n == "created-by-test.txt")
+        }),
+        "new file not shown after reload_and_reveal: {:?}",
+        lb0.item_names()
+    );
+
     let _ = std::any::type_name::<gtk::Widget>();
 }
 

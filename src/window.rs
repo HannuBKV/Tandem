@@ -423,6 +423,7 @@ impl WindowState {
         );
         let tandem = self.settings.borrow().tandem;
         self.set_enabled("new-folder", local_dir);
+        self.set_enabled("new-file", local_dir);
         self.folder_btn.set_sensitive(local_dir);
         self.set_enabled("rename", local_dir && selection >= 1);
         self.set_enabled("batch-rename", local_dir && selection >= 2);
@@ -548,6 +549,7 @@ impl WindowState {
         simple_action!("new-tab", |ws| ws.active_pane().new_tab_home());
         simple_action!("close-tab", |ws| ws.active_pane().close_active_tab());
         simple_action!("new-folder", WindowState::new_folder_dialog);
+        simple_action!("new-file", WindowState::new_file_dialog);
         simple_action!("rename", WindowState::rename_dialog);
         simple_action!("trash", WindowState::trash_selection);
         simple_action!("copy-other", |ws| ws.transfer_selection(OpKind::Copy));
@@ -1265,6 +1267,35 @@ impl WindowState {
         );
     }
 
+    fn new_file_dialog(self: &Rc<Self>) {
+        let Some(browser) = self.active_browser() else {
+            return;
+        };
+        let Some(dir) = browser.local_path() else {
+            self.toast("New files can only be created in local folders");
+            return;
+        };
+        let ws = self.clone();
+        let browser_clone = browser.clone();
+        dialogs::text_entry_dialog(
+            self,
+            "New File",
+            "_Create",
+            "untitled.txt",
+            true,
+            |name| ops::validate_name(name).is_ok(),
+            move |name| match ops::create_file(&dir, &name) {
+                Ok(path) => {
+                    ws.push_undo(UndoOp::NewFile { path: path.clone() });
+                    browser_clone.reload_and_reveal(&path);
+                }
+                Err(err) => {
+                    ws.error_dialog("Couldn't Create File", &err.message);
+                }
+            },
+        );
+    }
+
     fn rename_dialog(self: &Rc<Self>) {
         let Some(browser) = self.active_browser() else {
             return;
@@ -1765,6 +1796,13 @@ impl WindowState {
             "folder-new-symbolic",
             "mkdir create",
             |w| w.new_folder_dialog()
+        );
+        push_cmd!(
+            "New File…",
+            "Create an empty file in the current folder",
+            "text-x-generic-symbolic",
+            "touch create file",
+            |w| w.new_file_dialog()
         );
         push_cmd!(
             "Jump to Folder…",

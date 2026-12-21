@@ -1963,6 +1963,54 @@ impl Browser {
             });
             self.stack.add_controller(click);
         }
+        // Right-clicking empty space in the file view offers New Folder / New
+        // File for the current local folder. Clicks on rows/cells are ignored
+        // here so the row context menu handles them.
+        {
+            let weak = Rc::downgrade(self);
+            let gesture = gtk::GestureClick::new();
+            gesture.set_button(3);
+            gesture.connect_pressed(move |_, _, x, y| {
+                let Some(b) = weak.upgrade() else {
+                    return;
+                };
+                if !matches!(
+                    b.stack.visible_child_name().as_deref(),
+                    Some("view" | "empty" | "nomatch")
+                ) || b.local_path().is_none()
+                {
+                    return;
+                }
+                let mut on_item = false;
+                let stack_ptr = b.stack.as_ptr().cast::<std::ffi::c_void>();
+                if let Some(mut widget) = b.stack.pick(x, y, gtk::PickFlags::DEFAULT) {
+                    while widget.as_ptr().cast::<std::ffi::c_void>() != stack_ptr {
+                        if widget.has_css_class("tandem-list-row")
+                            || widget.has_css_class("tandem-grid-cell")
+                        {
+                            on_item = true;
+                            break;
+                        }
+                        match widget.parent() {
+                            Some(parent) => widget = parent,
+                            None => break,
+                        }
+                    }
+                }
+                if on_item {
+                    return;
+                }
+                b.window.set_active_pane(b.pane_index);
+                let popover = gtk::PopoverMenu::from_model(Some(&crate::menus::background_menu()));
+                popover.set_parent(&b.stack);
+                popover.set_has_arrow(false);
+                popover.connect_closed(|popover| popover.unparent());
+                let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+                popover.set_pointing_to(Some(&rect));
+                popover.popup();
+            });
+            self.stack.add_controller(gesture);
+        }
     }
 
     fn on_selection_changed(&self, sel: &gtk::MultiSelection, from_list: bool) {
