@@ -1065,6 +1065,27 @@ fn v01_acceptance_scenarios_with_ui() {
         "restoring a place was not saved"
     );
 
+    // Trash can never be hidden (it is emptied from its right-click menu).
+    ws3.hide_place("trash");
+    assert!(
+        sidebar.visible_place_ids().iter().any(|id| id == "trash"),
+        "Trash should never leave Places: {:?}",
+        sidebar.visible_place_ids()
+    );
+    assert!(
+        !sidebar.hidden_place_ids().iter().any(|id| id == "trash"),
+        "Trash should not appear in Hidden Places: {:?}",
+        sidebar.hidden_place_ids()
+    );
+    assert!(
+        !ws3.settings
+            .borrow()
+            .hidden_places
+            .iter()
+            .any(|id| id == "trash"),
+        "Trash must not be stored as a hidden place"
+    );
+
     let _ = std::any::type_name::<gtk::Widget>();
 }
 

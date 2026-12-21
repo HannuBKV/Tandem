@@ -18,7 +18,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
-use gio::prelude::FileExt;
+use gio::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictDecision {
@@ -881,6 +881,123 @@ pub fn restore_from_trash_at(original: &Path, trash_base: &Path) -> Result<PathB
     fs::rename(&trashed, original).map_err(|err| OpError::io_at(original, &err))?;
     let _ = fs::remove_file(info_dir.join(format!("{stem}.trashinfo")));
     Ok(original.to_path_buf())
+}
+
+/// Permanently delete every entry in one freedesktop Trash layout (`files/` and
+/// `info/`). Symlinks inside `files/` are removed as symlinks, never followed.
+/// Returns the number of top-level trashed entries removed.
+pub fn empty_trash_at(trash_base: &Path) -> Result<u64, OpError> {
+    let files_dir = trash_base.join("files");
+    let info_dir = trash_base.join("info");
+    let mut removed: u64 = 0;
+    let mut errors: Vec<String> = Vec::new();
+    if let Ok(read) = fs::read_dir(&files_dir) {
+        for entry in read.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            let result = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(&path),
+                Ok(_) => fs::remove_file(&path),
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(()) => removed += 1,
+                Err(err) => errors.push(format!("{}: {err}", path.display())),
+            }
+        }
+    }
+    if let Ok(read) = fs::read_dir(&info_dir) {
+        for entry in read.filter_map(|entry| entry.ok()) {
+            let path = entry.path();
+            if path.extension().and_then(OsStr::to_str) == Some("trashinfo")
+                && let Err(err) = fs::remove_file(&path)
+            {
+                errors.push(format!("{}: {err}", path.display()));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(removed)
+    } else {
+        Err(OpError {
+            kind: OpErrorKind::Io,
+            message: errors.join("\n"),
+            path: None,
+            cancelled: false,
+            stats: TransferStats {
+                items_copied: removed,
+                ..TransferStats::default()
+            },
+        })
+    }
+}
+
+fn current_uid() -> Option<u32> {
+    fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Uid:")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|value| value.parse::<u32>().ok())
+        })
+}
+
+/// All Trash directories Tandem should empty: the user's home Trash plus
+/// `.Trash-<uid>` directories on other mounted local filesystems.
+fn trash_bases() -> Vec<PathBuf> {
+    let mut bases = vec![trash_base_dir()];
+    if let Some(uid) = current_uid() {
+        let monitor = gio::VolumeMonitor::get();
+        for mount in monitor.mounts() {
+            let root = mount.root();
+            let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
+            if scheme != "file" {
+                continue;
+            }
+            let Some(path) = root.path() else {
+                continue;
+            };
+            if path == Path::new("/") {
+                continue;
+            }
+            let candidate = path.join(format!(".Trash-{uid}"));
+            if candidate.is_dir() && !bases.iter().any(|base| base == &candidate) {
+                bases.push(candidate);
+            }
+        }
+    }
+    bases
+}
+
+/// Permanently empty the Trash (home Trash and per-mount `.Trash-<uid>` dirs).
+pub fn empty_trash() -> Result<u64, OpError> {
+    let mut total: u64 = 0;
+    let mut errors: Vec<String> = Vec::new();
+    for base in trash_bases() {
+        match empty_trash_at(&base) {
+            Ok(count) => total += count,
+            Err(err) => {
+                if err.stats.items_copied > 0 {
+                    total += err.stats.items_copied;
+                }
+                errors.push(format!("{}: {}", base.display(), err.message));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(total)
+    } else {
+        Err(OpError {
+            kind: OpErrorKind::Io,
+            message: errors.join("\n"),
+            path: None,
+            cancelled: false,
+            stats: TransferStats {
+                items_copied: total,
+                ..TransferStats::default()
+            },
+        })
+    }
 }
 
 /// Move a local path to the Trash through GIO. If the Trash is unsupported the

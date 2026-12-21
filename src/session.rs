@@ -226,10 +226,13 @@ pub fn save_session_to(dir: &Path, session: &Session) -> io::Result<()> {
 }
 
 pub fn load_settings_from(dir: &Path) -> Settings {
-    fs::read_to_string(dir.join(SETTINGS_FILE))
+    let mut settings = fs::read_to_string(dir.join(SETTINGS_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Trash is always available and cannot be hidden.
+    settings.hidden_places.retain(|place| place != "trash");
+    settings
 }
 
 pub fn save_settings_to(dir: &Path, settings: &Settings) -> io::Result<()> {
@@ -377,6 +380,18 @@ mod tests {
         assert!(loaded.bookmarks.is_empty());
         assert_eq!(loaded.sidebar_width, default_sidebar_width());
         assert!(loaded.hidden_places.is_empty());
+    }
+
+    #[test]
+    fn trash_is_never_hidden_by_settings() {
+        let dir = TempDir::new("trash-hidden");
+        fs::write(
+            dir.path().join(SETTINGS_FILE),
+            br#"{"show_hidden": false, "sidebar_visible": true, "tandem": true, "bookmarks": [], "hidden_places": ["templates", "trash"]}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from(dir.path());
+        assert_eq!(loaded.hidden_places, vec!["templates".to_string()]);
     }
 
     #[test]

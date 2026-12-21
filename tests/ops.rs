@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tandem::ops::{
     ConflictDecision, ConflictRequest, OpError, OpErrorKind, OpsContext, Progress, TestFaults,
-    batch_rename, copy_into_dir, create_folder, move_into_dir, rename_path, restore_from_trash_at,
-    trash_path,
+    batch_rename, copy_into_dir, create_folder, empty_trash_at, move_into_dir, rename_path,
+    restore_from_trash_at, trash_path,
 };
 
 const OLD: &[u8] = b"ORIGINAL-DESTINATION-CONTENT";
@@ -628,4 +628,40 @@ fn restores_a_trashed_entry_from_trashinfo() {
     let err = restore_from_trash_at(&original, &trash).unwrap_err();
     assert_eq!(err.kind, OpErrorKind::Exists);
     assert!(payload.exists());
+}
+
+#[test]
+fn empties_a_freedesktop_trash_without_following_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trash = tmp.path().join("Trash");
+    fs::create_dir_all(trash.join("files")).unwrap();
+    fs::create_dir_all(trash.join("info")).unwrap();
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, b"keep me").unwrap();
+
+    fs::write(trash.join("files/a.txt"), b"a").unwrap();
+    fs::create_dir_all(trash.join("files/folder/sub")).unwrap();
+    fs::write(trash.join("files/folder/sub/b.txt"), b"b").unwrap();
+    std::os::unix::fs::symlink(&outside, trash.join("files/link")).unwrap();
+    fs::write(trash.join("info/a.txt.trashinfo"), b"x").unwrap();
+    fs::write(trash.join("info/folder.trashinfo"), b"x").unwrap();
+    // A non-trashinfo file in info/ is left alone.
+    fs::write(trash.join("info/notes.txt"), b"keep").unwrap();
+
+    let removed = empty_trash_at(&trash).unwrap();
+    assert_eq!(removed, 3);
+    assert!(trash.join("files").is_dir());
+    assert_eq!(
+        fs::read_dir(trash.join("files")).unwrap().count(),
+        0,
+        "files/ should be empty"
+    );
+    assert!(!trash.join("info/a.txt.trashinfo").exists());
+    assert!(!trash.join("info/folder.trashinfo").exists());
+    assert_eq!(fs::read(trash.join("info/notes.txt")).unwrap(), b"keep");
+    assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+
+    // Emptying again is a no-op, and a missing Trash layout yields 0.
+    assert_eq!(empty_trash_at(&trash).unwrap(), 0);
+    assert_eq!(empty_trash_at(&tmp.path().join("no-trash")).unwrap(), 0);
 }

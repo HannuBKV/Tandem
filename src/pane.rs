@@ -475,6 +475,16 @@ impl Pane {
         }
     }
 
+    /// Reload tabs currently showing the Trash.
+    pub fn reload_trash_tabs(&self) {
+        let tabs: Vec<Rc<TabWidget>> = self.tabs.borrow().clone();
+        for tab in tabs {
+            if tab.browser.uri().starts_with("trash:") {
+                tab.browser.reload_or_remount();
+            }
+        }
+    }
+
     /// Reload tabs currently showing any of the given directories.
     pub fn reload_matching_dirs(&self, canonical_dirs: &[std::path::PathBuf]) {
         let tabs: Vec<Rc<TabWidget>> = self.tabs.borrow().clone();

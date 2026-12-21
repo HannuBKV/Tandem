@@ -194,6 +194,31 @@ impl Sidebar {
         row.add_controller(gesture);
     }
 
+    fn attach_trash_menu(&self, row: &gtk::ListBoxRow) {
+        let menu = gio::Menu::new();
+        menu.append(Some("Empty Trash…"), Some("sidebar.empty-trash"));
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(row);
+        popover.set_has_arrow(false);
+        let group = gio::SimpleActionGroup::new();
+        let empty = gio::SimpleAction::new("empty-trash", None);
+        let window = self.window.clone();
+        empty.connect_activate(move |_, _| {
+            window.empty_trash_dialog();
+        });
+        group.add_action(&empty);
+        popover.insert_action_group("sidebar", Some(&group));
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        let popover_clone = popover.clone();
+        gesture.connect_pressed(move |_, _, x, y| {
+            let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+            popover_clone.set_pointing_to(Some(&rect));
+            popover_clone.popup();
+        });
+        row.add_controller(gesture);
+    }
+
     fn attach_bookmark_menu(&self, row: &gtk::ListBoxRow, uri: &str) {
         let menu = gio::Menu::new();
         menu.append(Some("Remove Bookmark"), Some("sidebar.remove"));
@@ -256,7 +281,11 @@ impl Sidebar {
 
     fn add_place_row(&self, place_id: &str, label: &str, icon_name: &str, uri: &str) {
         let row = self.make_uri_row(label, icon_name, uri);
-        self.attach_place_menu(&row, place_id, label, false);
+        if place_id == "trash" {
+            self.attach_trash_menu(&row);
+        } else {
+            self.attach_place_menu(&row, place_id, label, false);
+        }
         self.list.append(&row);
         self.place_ids.borrow_mut().push(place_id.to_string());
         self.rows.borrow_mut().push((uri.to_string(), row));
@@ -446,7 +475,7 @@ impl Sidebar {
             Some("trash:///".to_string()),
         ));
         for (id, label, icon, uri) in &places {
-            if hidden_ids.iter().any(|hidden| hidden.as_str() == *id) {
+            if *id != "trash" && hidden_ids.iter().any(|hidden| hidden.as_str() == *id) {
                 continue;
             }
             if let Some(uri) = uri {
@@ -522,7 +551,9 @@ impl Sidebar {
 
         let hidden_places: Vec<&(&str, &str, &str, Option<String>)> = places
             .iter()
-            .filter(|place| hidden_ids.iter().any(|hidden| hidden.as_str() == place.0))
+            .filter(|place| {
+                place.0 != "trash" && hidden_ids.iter().any(|hidden| hidden.as_str() == place.0)
+            })
             .collect();
         if !hidden_places.is_empty() {
             self.hidden_place_ids

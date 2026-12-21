@@ -904,6 +904,9 @@ impl WindowState {
     }
 
     pub fn hide_place(&self, id: &str) {
+        if id == "trash" {
+            return;
+        }
         let changed = {
             let mut settings = self.settings.borrow_mut();
             if settings.hidden_places.iter().any(|place| place == id) {
@@ -935,6 +938,79 @@ impl WindowState {
                 sidebar.rebuild();
             }
         }
+    }
+
+    pub fn empty_trash_dialog(self: &Rc<Self>) {
+        let dialog = libadwaita::AlertDialog::builder()
+            .heading("Empty Trash?")
+            .body("Permanently delete all items in the Trash? This cannot be undone.")
+            .build();
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("empty", "_Empty Trash");
+        dialog.set_response_appearance("empty", libadwaita::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let ws = self.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |response| {
+                if response.as_str() == "empty" {
+                    ws.empty_trash_now();
+                }
+            },
+        );
+    }
+
+    pub fn empty_trash_now(self: &Rc<Self>) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ops::empty_trash());
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some(ws) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            match rx.try_recv() {
+                Ok(Ok(removed)) => {
+                    ws.toast(&format!(
+                        "Emptied Trash — {} item{} deleted",
+                        removed,
+                        if removed == 1 { "" } else { "s" }
+                    ));
+                    ws.refresh_trash_views();
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    let done = err.stats.items_copied;
+                    if done > 0 {
+                        ws.toast(&format!(
+                            "Deleted {done} item{} from Trash, but some items could not be removed",
+                            if done == 1 { "" } else { "s" }
+                        ));
+                    }
+                    ws.error_dialog("Couldn't Empty Trash Completely", &err.message);
+                    ws.refresh_trash_views();
+                    glib::ControlFlow::Break
+                }
+                Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(TryRecvError::Disconnected) => {
+                    ws.error_dialog(
+                        "Couldn't Empty Trash",
+                        "The trash worker stopped unexpectedly.",
+                    );
+                    glib::ControlFlow::Break
+                }
+            }
+        });
+    }
+
+    fn refresh_trash_views(&self) {
+        for pane in [self.pane(0), self.pane(1)] {
+            pane.reload_trash_tabs();
+        }
+        self.update_actions();
     }
 
     pub fn is_place_hidden(&self, id: &str) -> bool {
