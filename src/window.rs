@@ -903,6 +903,48 @@ impl WindowState {
         self.update_actions();
     }
 
+    pub fn hide_place(&self, id: &str) {
+        let changed = {
+            let mut settings = self.settings.borrow_mut();
+            if settings.hidden_places.iter().any(|place| place == id) {
+                false
+            } else {
+                settings.hidden_places.push(id.to_string());
+                settings.hidden_places.sort();
+                true
+            }
+        };
+        if changed {
+            self.save_settings();
+            if let Some(sidebar) = self.sidebar.get() {
+                sidebar.rebuild();
+            }
+        }
+    }
+
+    pub fn show_place(&self, id: &str) {
+        let changed = {
+            let mut settings = self.settings.borrow_mut();
+            let before = settings.hidden_places.len();
+            settings.hidden_places.retain(|place| place != id);
+            settings.hidden_places.len() != before
+        };
+        if changed {
+            self.save_settings();
+            if let Some(sidebar) = self.sidebar.get() {
+                sidebar.rebuild();
+            }
+        }
+    }
+
+    pub fn is_place_hidden(&self, id: &str) -> bool {
+        self.settings
+            .borrow()
+            .hidden_places
+            .iter()
+            .any(|place| place == id)
+    }
+
     fn on_sidebar_position_changed(self: &Rc<Self>, position: i32) {
         if !self.settings.borrow().sidebar_visible || self.sidebar_paned.start_child().is_none() {
             return;

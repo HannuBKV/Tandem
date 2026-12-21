@@ -167,3 +167,11 @@ paned.tandem-sidebar-paned > separator {
 paned.tandem-sidebar-paned > separator:hover {
   background: alpha(currentColor, 0.14);
 }
+
+/* Hidden Places section */
+.hidden-place-row {
+  opacity: 0.55;
+}
+.hidden-place-row:hover {
+  opacity: 0.85;
+}

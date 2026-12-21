@@ -16,6 +16,8 @@ pub struct Sidebar {
     list: gtk::ListBox,
     window: Rc<WindowState>,
     rows: RefCell<Vec<(String, gtk::ListBoxRow)>>,
+    place_ids: RefCell<Vec<String>>,
+    hidden_place_ids: RefCell<Vec<String>>,
     vm: gio::VolumeMonitor,
     devices_expanded: Cell<bool>,
 }
@@ -67,6 +69,8 @@ impl Sidebar {
             list,
             window,
             rows: RefCell::new(Vec::new()),
+            place_ids: RefCell::new(Vec::new()),
+            hidden_place_ids: RefCell::new(Vec::new()),
             vm: gio::VolumeMonitor::get(),
             devices_expanded: Cell::new(true),
         });
@@ -138,9 +142,83 @@ impl Sidebar {
     fn clear(&self) {
         self.list.remove_all();
         self.rows.borrow_mut().clear();
+        self.place_ids.borrow_mut().clear();
+        self.hidden_place_ids.borrow_mut().clear();
     }
 
-    fn add_uri_row(&self, label: &str, icon_name: &str, uri: &str, bookmark: bool) {
+    fn attach_place_menu(
+        &self,
+        row: &gtk::ListBoxRow,
+        place_id: &str,
+        label: &str,
+        hidden_menu: bool,
+    ) {
+        let menu = gio::Menu::new();
+        let action_name = if hidden_menu {
+            "show-place"
+        } else {
+            "hide-place"
+        };
+        let item_label = if hidden_menu {
+            format!("Show {label}")
+        } else {
+            format!("Hide {label}")
+        };
+        menu.append(Some(&item_label), Some(&format!("sidebar.{action_name}")));
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(row);
+        popover.set_has_arrow(false);
+        let group = gio::SimpleActionGroup::new();
+        let action = gio::SimpleAction::new(action_name, None);
+        let window = self.window.clone();
+        let id = place_id.to_string();
+        action.connect_activate(move |_, _| {
+            if hidden_menu {
+                window.show_place(&id);
+            } else {
+                window.hide_place(&id);
+            }
+        });
+        group.add_action(&action);
+        popover.insert_action_group("sidebar", Some(&group));
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        let popover_clone = popover.clone();
+        gesture.connect_pressed(move |_, _, x, y| {
+            let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+            popover_clone.set_pointing_to(Some(&rect));
+            popover_clone.popup();
+        });
+        row.add_controller(gesture);
+    }
+
+    fn attach_bookmark_menu(&self, row: &gtk::ListBoxRow, uri: &str) {
+        let menu = gio::Menu::new();
+        menu.append(Some("Remove Bookmark"), Some("sidebar.remove"));
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(row);
+        popover.set_has_arrow(false);
+        let group = gio::SimpleActionGroup::new();
+        let remove = gio::SimpleAction::new("remove", None);
+        let uri_owned = uri.to_string();
+        let window = self.window.clone();
+        remove.connect_activate(move |_, _| {
+            window.remove_bookmark_uri(&uri_owned);
+        });
+        group.add_action(&remove);
+        popover.insert_action_group("sidebar", Some(&group));
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        let popover_clone = popover.clone();
+        gesture.connect_pressed(move |_, _, x, y| {
+            let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+            popover_clone.set_pointing_to(Some(&rect));
+            popover_clone.popup();
+        });
+        row.add_controller(gesture);
+    }
+
+    fn make_uri_row(&self, label: &str, icon_name: &str, uri: &str) -> gtk::ListBoxRow {
         let row = gtk::ListBoxRow::new();
         row.set_activatable(true);
         let child = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -157,41 +235,75 @@ impl Sidebar {
         child.append(&icon);
         child.append(&text);
         row.set_child(Some(&child));
-
         if let Some(path) = gio::File::for_uri(uri).path() {
             row.set_tooltip_text(Some(&format::shorten_home(&path)));
-        } else {
+        } else if !uri.is_empty() {
             row.set_tooltip_text(Some(uri));
         }
+        row
+    }
 
+    fn add_uri_row(&self, label: &str, icon_name: &str, uri: &str, bookmark: bool) {
+        let row = self.make_uri_row(label, icon_name, uri);
         if bookmark {
-            let menu = gio::Menu::new();
-            menu.append(Some("Remove Bookmark"), Some("sidebar.remove"));
-            let popover = gtk::PopoverMenu::from_model(Some(&menu));
-            popover.set_parent(&row);
-            popover.set_has_arrow(false);
-            let group = gio::SimpleActionGroup::new();
-            let remove = gio::SimpleAction::new("remove", None);
-            let uri_owned = uri.to_string();
-            let window = self.window.clone();
-            remove.connect_activate(move |_, _| {
-                window.remove_bookmark_uri(&uri_owned);
-            });
-            group.add_action(&remove);
-            popover.insert_action_group("sidebar", Some(&group));
-            let gesture = gtk::GestureClick::new();
-            gesture.set_button(3);
-            let popover_clone = popover.clone();
-            gesture.connect_pressed(move |_, _, x, y| {
-                let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
-                popover_clone.set_pointing_to(Some(&rect));
-                popover_clone.popup();
-            });
-            row.add_controller(gesture);
+            self.attach_bookmark_menu(&row, uri);
         }
-
         self.list.append(&row);
         self.rows.borrow_mut().push((uri.to_string(), row));
+    }
+
+    fn add_place_row(&self, place_id: &str, label: &str, icon_name: &str, uri: &str) {
+        let row = self.make_uri_row(label, icon_name, uri);
+        self.attach_place_menu(&row, place_id, label, false);
+        self.list.append(&row);
+        self.place_ids.borrow_mut().push(place_id.to_string());
+        self.rows.borrow_mut().push((uri.to_string(), row));
+    }
+
+    fn add_hidden_place_row(
+        &self,
+        place_id: &str,
+        label: &str,
+        icon_name: &str,
+        uri: Option<&str>,
+    ) {
+        let uri_text = uri.unwrap_or("");
+        let row = self.make_uri_row(label, icon_name, uri_text);
+        row.add_css_class("hidden-place-row");
+        if uri.is_none() {
+            row.set_activatable(false);
+        }
+        let child = row
+            .child()
+            .and_then(|w| w.downcast::<gtk::Box>().ok())
+            .expect("place row box");
+        let show_btn = gtk::Button::with_label("Show");
+        show_btn.add_css_class("flat");
+        show_btn.add_css_class("caption");
+        show_btn.set_valign(gtk::Align::Center);
+        show_btn.set_tooltip_text(Some(&format!("Show {label} in Places")));
+        let window = self.window.clone();
+        let id = place_id.to_string();
+        show_btn.connect_clicked(move |_| {
+            window.show_place(&id);
+        });
+        child.append(&show_btn);
+        self.attach_place_menu(&row, place_id, label, true);
+        self.list.append(&row);
+        self.hidden_place_ids
+            .borrow_mut()
+            .push(place_id.to_string());
+        if let Some(uri) = uri {
+            self.rows.borrow_mut().push((uri.to_string(), row));
+        }
+    }
+
+    pub fn visible_place_ids(&self) -> Vec<String> {
+        self.place_ids.borrow().clone()
+    }
+
+    pub fn hidden_place_ids(&self) -> Vec<String> {
+        self.hidden_place_ids.borrow().clone()
     }
 
     fn add_header(&self, title: &str) {
@@ -238,54 +350,68 @@ impl Sidebar {
 
     pub fn rebuild(self: &Rc<Self>) {
         self.clear();
-        // Places.
+        // Places. Hidden places are remembered by stable id and shown in a
+        // dimmed "Hidden Places" section where they can be restored.
         self.add_header("Places");
         let home = glib::home_dir();
-        self.add_uri_row(
+        let hidden_ids: Vec<String> = self.window.settings.borrow().hidden_places.clone();
+        let mut places: Vec<(&str, &str, &str, Option<String>)> = vec![(
+            "home",
             "Home",
             "user-home-symbolic",
-            gio::File::for_path(&home).uri().as_str(),
-            false,
-        );
+            Some(gio::File::for_path(&home).uri().to_string()),
+        )];
         let specials = [
             (
                 glib::UserDirectory::Documents,
+                "documents",
                 "Documents",
                 "folder-documents-symbolic",
             ),
             (
                 glib::UserDirectory::Downloads,
+                "downloads",
                 "Downloads",
                 "folder-download-symbolic",
             ),
-            (glib::UserDirectory::Music, "Music", "folder-music-symbolic"),
+            (
+                glib::UserDirectory::Music,
+                "music",
+                "Music",
+                "folder-music-symbolic",
+            ),
             (
                 glib::UserDirectory::Pictures,
+                "pictures",
                 "Pictures",
                 "folder-pictures-symbolic",
             ),
             (
                 glib::UserDirectory::Videos,
+                "videos",
                 "Videos",
                 "folder-videos-symbolic",
             ),
             (
                 glib::UserDirectory::Desktop,
+                "desktop",
                 "Desktop",
                 "user-desktop-symbolic",
             ),
             (
                 glib::UserDirectory::Templates,
+                "templates",
                 "Templates",
                 "folder-templates-symbolic",
             ),
             (
                 glib::UserDirectory::PublicShare,
+                "public",
                 "Public",
                 "folder-publicshare-symbolic",
             ),
         ];
-        for (dir, label, icon) in specials {
+        for (dir, id, label, icon) in specials {
             // Prefer the XDG user dir; fall back to the conventional folder
             // under $HOME when user-dirs.dirs is missing (fresh or isolated
             // XDG_CONFIG_HOME), so Downloads/Pictures/etc. always show up when
@@ -300,12 +426,23 @@ impl Sidebar {
                         None
                     }
                 });
-            if let Some(path) = resolved {
-                let uri = gio::File::for_path(&path).uri().to_string();
-                self.add_uri_row(label, icon, &uri, false);
+            let uri = resolved.map(|path| gio::File::for_path(&path).uri().to_string());
+            places.push((id, label, icon, uri));
+        }
+        places.push((
+            "trash",
+            "Trash",
+            "user-trash-symbolic",
+            Some("trash:///".to_string()),
+        ));
+        for (id, label, icon, uri) in &places {
+            if hidden_ids.iter().any(|hidden| hidden == id) {
+                continue;
+            }
+            if let Some(uri) = uri {
+                self.add_place_row(id, label, icon, uri);
             }
         }
-        self.add_uri_row("Trash", "user-trash-symbolic", "trash:///", false);
 
         // Bookmarks.
         let bookmarks = self.window.settings.borrow().bookmarks.clone();
@@ -370,6 +507,17 @@ impl Sidebar {
                     self.list.append(&row);
                     self.rows.borrow_mut().push((uri, row));
                 }
+            }
+        }
+
+        let hidden_places: Vec<&(&str, &str, &str, Option<String>)> = places
+            .iter()
+            .filter(|(id, _, _, _)| hidden_ids.iter().any(|hidden| hidden == id))
+            .collect();
+        if !hidden_places.is_empty() {
+            self.add_header("Hidden Places");
+            for (id, label, icon, uri) in hidden_places {
+                self.add_hidden_place_row(id, label, icon, uri.as_deref());
             }
         }
         self.update_active();

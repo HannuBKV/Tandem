@@ -148,6 +148,9 @@ pub struct Settings {
     /// Sidebar width in pixels (clamped when applied).
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: i32,
+    /// Place ids hidden from the sidebar Places list.
+    #[serde(default)]
+    pub hidden_places: Vec<String>,
     /// Bookmarked locations as GIO URIs.
     pub bookmarks: Vec<String>,
 }
@@ -164,6 +167,7 @@ impl Default for Settings {
             tandem: true,
             vim_keys: false,
             sidebar_width: default_sidebar_width(),
+            hidden_places: Vec::new(),
             bookmarks: Vec::new(),
         }
     }
@@ -348,6 +352,7 @@ mod tests {
             tandem: false,
             vim_keys: true,
             sidebar_width: 340,
+            hidden_places: vec!["templates".into(), "public".into()],
             bookmarks: vec!["file:///home/hannu/3Dmodels".into()],
         };
         save_settings_to(dir.path(), &settings).unwrap();
@@ -371,6 +376,7 @@ mod tests {
         assert!(loaded.tandem);
         assert!(loaded.bookmarks.is_empty());
         assert_eq!(loaded.sidebar_width, default_sidebar_width());
+        assert!(loaded.hidden_places.is_empty());
     }
 
     #[test]

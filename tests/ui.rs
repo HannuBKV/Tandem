@@ -986,6 +986,70 @@ fn v01_acceptance_scenarios_with_ui() {
         "sidebar width should be restored after toggling visibility"
     );
 
+    // Places can be hidden and restored; hidden places appear in a dedicated
+    // "Hidden Places" section and the choice persists in settings.json.
+    let sidebar = ws3.sidebar.get().unwrap().clone();
+    assert!(
+        sidebar
+            .visible_place_ids()
+            .iter()
+            .any(|id| id == "templates"),
+        "Templates should be a visible place by default: {:?}",
+        sidebar.visible_place_ids()
+    );
+    ws3.hide_place("templates");
+    assert!(
+        !sidebar
+            .visible_place_ids()
+            .iter()
+            .any(|id| id == "templates"),
+        "hidden place still listed in Places: {:?}",
+        sidebar.visible_place_ids()
+    );
+    assert!(
+        sidebar
+            .visible_place_ids()
+            .iter()
+            .any(|id| id == "documents"),
+        "hiding one place must keep the others: {:?}",
+        sidebar.visible_place_ids()
+    );
+    assert!(
+        sidebar
+            .hidden_place_ids()
+            .iter()
+            .any(|id| id == "templates"),
+        "hidden place missing from the Hidden Places section: {:?}",
+        sidebar.hidden_place_ids()
+    );
+    assert!(
+        session::load_settings_from(&tandem_dir)
+            .hidden_places
+            .iter()
+            .any(|id| id == "templates"),
+        "hidden place was not saved"
+    );
+    ws3.show_place("templates");
+    assert!(
+        sidebar
+            .visible_place_ids()
+            .iter()
+            .any(|id| id == "templates"),
+        "restored place missing from Places: {:?}",
+        sidebar.visible_place_ids()
+    );
+    assert!(
+        sidebar.hidden_place_ids().is_empty(),
+        "hidden places section should be empty after restoring: {:?}",
+        sidebar.hidden_place_ids()
+    );
+    assert!(
+        session::load_settings_from(&tandem_dir)
+            .hidden_places
+            .is_empty(),
+        "restoring a place was not saved"
+    );
+
     let _ = std::any::type_name::<gtk::Widget>();
 }
 
